@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
@@ -31,8 +33,14 @@ class Peer {
   final String name;
   final String ip;
   final int port;
+  final String platform;
 
-  Peer({required this.name, required this.ip, required this.port});
+  Peer({
+    required this.name,
+    required this.ip,
+    required this.port,
+    this.platform = '',
+  });
 }
 
 class DigestSink implements Sink<Digest> {
@@ -55,10 +63,15 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
+  static const MethodChannel _lockChannel = MethodChannel('lanjet/locks');
+  static const int _udpPort = 53318;
+
   HttpServer? server;
   int serverPort = 8080;
   RawDatagramSocket? udp;
   Timer? heartbeatTimer;
+  Timer? receiveIdleTimer;
+  Timer? discoveryTimer;
 
   final Map<String, Peer> peers = {};
   final TextEditingController ipController = TextEditingController();
@@ -75,32 +88,69 @@ class _HomePageState extends State<HomePage> {
   bool sending = false;
   bool receiving = false;
   bool lastCompleted = false;
+  bool cancelRequested = false;
+  bool cancelReceiving = false;
+  bool scanning = false;
+
   double progress = 0;
   double incomingProgress = 0;
   double speedMb = 0;
+
+  HttpClient? activeSendClient;
+  DateTime lastReceiveUi = DateTime.fromMillisecondsSinceEpoch(0);
+
   final List<String> logs = [];
 
   @override
   void initState() {
     super.initState();
-    WakelockPlus.enable();
+    _acquireLocks();
     initApp();
-    heartbeatTimer = Timer.periodic(const Duration(seconds: 2), (_) {
-      WakelockPlus.enable();
+    heartbeatTimer = Timer.periodic(const Duration(seconds: 3), (_) {
       sendUdpAnnounce();
       ensureServerAlive();
+    });
+    discoveryTimer = Timer.periodic(const Duration(seconds: 12), (_) {
+      if (peers.isEmpty && !scanning) {
+        scanLan(silent: true);
+      }
     });
   }
 
   @override
   void dispose() {
     heartbeatTimer?.cancel();
+    discoveryTimer?.cancel();
+    receiveIdleTimer?.cancel();
+    activeSendClient?.close(force: true);
     udp?.close();
     server?.close(force: true);
     ipController.dispose();
     nameController.dispose();
-    WakelockPlus.disable();
+    _releaseLocks();
     super.dispose();
+  }
+
+  Future<void> _acquireLocks() async {
+    try {
+      await WakelockPlus.enable();
+    } catch (_) {}
+    if (Platform.isAndroid) {
+      try {
+        await _lockChannel.invokeMethod('acquire');
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _releaseLocks() async {
+    try {
+      await WakelockPlus.disable();
+    } catch (_) {}
+    if (Platform.isAndroid) {
+      try {
+        await _lockChannel.invokeMethod('release');
+      } catch (_) {}
+    }
   }
 
   Future<void> initApp() async {
@@ -122,7 +172,9 @@ class _HomePageState extends State<HomePage> {
 
     Directory? dir;
     if (Platform.isAndroid) {
-      dir = await getExternalStorageDirectory();
+      try {
+        dir = await getExternalStorageDirectory();
+      } catch (_) {}
     }
     dir ??= await getApplicationDocumentsDirectory();
 
@@ -134,6 +186,9 @@ class _HomePageState extends State<HomePage> {
 
     await startServer();
     await startUdp();
+    Future.delayed(const Duration(seconds: 2), () {
+      if (mounted) scanLan(silent: true);
+    });
   }
 
   Future<String> getLocalIp() async {
@@ -227,7 +282,47 @@ class _HomePageState extends State<HomePage> {
     return digest.toString();
   }
 
+  void resetReceiveIdleTimer() {
+    receiveIdleTimer?.cancel();
+    receiveIdleTimer = Timer(const Duration(seconds: 6), () {
+      if (mounted && receiving) {
+        setState(() {
+          receiving = false;
+          incomingProgress = 0;
+          transferStatus =
+              'Receive idle / interrupted (partial saved, ready to resume)';
+        });
+      }
+    });
+  }
+
+  Future<void> _verifyReceivedFile(
+    String finalPath,
+    String expectedHash,
+    String safeName,
+    String fromName,
+    String remoteIp,
+  ) async {
+    try {
+      final digest = await hashFile(File(finalPath));
+      if (digest == expectedHash) {
+        addLog('SHA-256 verified: $safeName');
+      } else {
+        if (mounted) {
+          setState(() {
+            transferStatus =
+                'SHA-256 mismatch for $safeName from $fromName ($remoteIp)';
+          });
+        }
+        addLog('SHA-256 mismatch: $safeName');
+      }
+    } catch (_) {}
+  }
+
   Future<void> handleRequest(HttpRequest req) async {
+    RandomAccessFile? raf;
+    bool responseClosed = false;
+
     try {
       if (req.uri.path == '/ping') {
         req.response.headers.contentType = ContentType.json;
@@ -235,6 +330,7 @@ class _HomePageState extends State<HomePage> {
           'app': 'lanjet',
           'name': deviceName,
           'port': serverPort,
+          'platform': Platform.operatingSystem,
         }));
         await req.response.close();
         return;
@@ -287,43 +383,48 @@ class _HomePageState extends State<HomePage> {
             return;
           }
 
-          final raf = await partFile.open(mode: FileMode.append);
-          await for (final chunk in req) {
-            await raf.writeFrom(chunk);
-          }
-          final newLen = await raf.length();
-          await raf.close();
+          cancelReceiving = false;
+          receiving = true;
+          resetReceiveIdleTimer();
 
-          if (mounted) {
-            setState(() {
-              receiving = true;
-              incomingProgress = total > 0 ? (newLen / total).clamp(0.0, 1.0) : 0;
-              transferStatus =
-                  'Receiving from $fromName ($remoteIp): $safeName ${(incomingProgress * 100).toStringAsFixed(1)}%';
-            });
+          raf = await partFile.open(mode: FileMode.append);
+          var newLen = curLen;
+
+          await for (final chunk in req) {
+            if (cancelReceiving) {
+              throw Exception('Cancelled by user');
+            }
+            await raf.writeFrom(chunk);
+            newLen += chunk.length;
+            resetReceiveIdleTimer();
+
+            final now = DateTime.now();
+            if (mounted &&
+                now.difference(lastReceiveUi).inMilliseconds >= 150) {
+              lastReceiveUi = now;
+              setState(() {
+                incomingProgress =
+                    total > 0 ? (newLen / total).clamp(0.0, 1.0) : 0;
+                transferStatus =
+                    'Receiving from $fromName ($remoteIp): $safeName ${(incomingProgress * 100).toStringAsFixed(1)}%';
+              });
+            }
           }
+
+          await raf.flush();
+          await raf.close();
+          raf = null;
+          newLen = await partFile.length();
 
           if (total > 0 && newLen >= total) {
-            if (expectedHash.isNotEmpty) {
-              final digest = await hashFile(partFile);
-              if (digest != expectedHash) {
-                if (mounted) {
-                  setState(() {
-                    receiving = false;
-                    transferStatus =
-                        'SHA-256 mismatch from $fromName ($remoteIp): $safeName';
-                  });
-                }
-                req.response.statusCode = 422;
-                req.response.write('sha256 mismatch');
-                await req.response.close();
-                return;
-              }
-            }
-
             final existing = File(finalPath);
             if (await existing.exists()) await existing.delete();
             await partFile.rename(finalPath);
+
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(jsonEncode({'offset': newLen}));
+            await req.response.close();
+            responseClosed = true;
 
             if (mounted) {
               setState(() {
@@ -333,15 +434,41 @@ class _HomePageState extends State<HomePage> {
                 progress = 1.0;
                 speedMb = 0;
                 transferStatus =
-                    'Received from $fromName ($remoteIp): $safeName';
+                    'Received successfully: $safeName from $fromName ($remoteIp)';
               });
             }
             addLog('Received from $fromName ($remoteIp): $safeName');
+
+            if (expectedHash.isNotEmpty) {
+              unawaited(
+                _verifyReceivedFile(
+                  finalPath,
+                  expectedHash,
+                  safeName,
+                  fromName,
+                  remoteIp,
+                ),
+              );
+            }
+            return;
           }
 
           req.response.headers.contentType = ContentType.json;
           req.response.write(jsonEncode({'offset': newLen}));
           await req.response.close();
+          responseClosed = true;
+
+          final now = DateTime.now();
+          if (mounted &&
+              now.difference(lastReceiveUi).inMilliseconds >= 150) {
+            lastReceiveUi = now;
+            setState(() {
+              incomingProgress =
+                  total > 0 ? (newLen / total).clamp(0.0, 1.0) : 0;
+              transferStatus =
+                  'Receiving from $fromName ($remoteIp): $safeName ${(incomingProgress * 100).toStringAsFixed(1)}%';
+            });
+          }
           return;
         }
       }
@@ -350,14 +477,28 @@ class _HomePageState extends State<HomePage> {
       await req.response.close();
     } catch (e) {
       try {
-        req.response.statusCode = 500;
-        req.response.write('$e');
-        await req.response.close();
+        await raf?.flush();
+        await raf?.close();
       } catch (_) {}
+
+      receiveIdleTimer?.cancel();
       if (mounted) {
         setState(() {
-          transferStatus = 'Receive error: $e';
+          receiving = false;
+          incomingProgress = 0;
+          transferStatus = cancelReceiving
+              ? 'Receive cancelled by user (partial saved for resume)'
+              : 'Receive interrupted: $e (partial saved for resume)';
         });
+      }
+      addLog('Receive error: $e');
+
+      if (!responseClosed) {
+        try {
+          req.response.statusCode = 500;
+          req.response.write('$e');
+          await req.response.close();
+        } catch (_) {}
       }
     }
   }
@@ -367,7 +508,7 @@ class _HomePageState extends State<HomePage> {
       udp?.close();
       udp = await RawDatagramSocket.bind(
         InternetAddress.anyIPv4,
-        53318,
+        _udpPort,
         reuseAddress: true,
       );
       udp!.broadcastEnabled = true;
@@ -382,13 +523,19 @@ class _HomePageState extends State<HomePage> {
               final ip = dg.address.address;
               final port = (map['port'] as num?)?.toInt() ?? 8080;
               String name = (map['name'] as String?) ?? '';
+              final platform = (map['platform'] as String?) ?? '';
               if (name.isEmpty || name.toLowerCase() == 'localhost') {
                 name = 'Device ${ip.split('.').last}';
               }
 
               if (ip != localIp && ip != '127.0.0.1' && mounted) {
                 setState(() {
-                  peers[ip] = Peer(name: name, ip: ip, port: port);
+                  peers[ip] = Peer(
+                    name: name,
+                    ip: ip,
+                    port: port,
+                    platform: platform,
+                  );
                 });
               }
             }
@@ -402,14 +549,108 @@ class _HomePageState extends State<HomePage> {
 
   void sendUdpAnnounce() {
     if (udp == null) return;
+
     final payload = utf8.encode(jsonEncode({
       'app': 'lanjet',
       'name': deviceName,
       'port': serverPort,
+      'platform': Platform.operatingSystem,
     }));
+
     try {
-      udp?.send(payload, InternetAddress('255.255.255.255'), 53318);
+      udp?.send(payload, InternetAddress('255.255.255.255'), _udpPort);
     } catch (_) {}
+
+    try {
+      udp?.send(payload, InternetAddress('224.0.0.167'), _udpPort);
+    } catch (_) {}
+
+    final parts = localIp.split('.');
+    if (parts.length == 4) {
+      final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
+      try {
+        udp?.send(payload, InternetAddress('$prefix.255'), _udpPort);
+      } catch (_) {}
+
+      final myLast = int.tryParse(parts[3]) ?? 0;
+      for (int i = 1; i <= 254; i++) {
+        if (i == myLast) continue;
+        try {
+          udp?.send(payload, InternetAddress('$prefix.$i'), _udpPort);
+        } catch (_) {}
+      }
+    }
+  }
+
+  Future<void> scanLan({bool silent = false}) async {
+    if (scanning) return;
+    scanning = true;
+    if (!silent && mounted) {
+      setState(() {
+        serverStatus = serverStatus;
+      });
+      addLog('Scanning local network...');
+    }
+
+    sendUdpAnnounce();
+
+    final parts = localIp.split('.');
+    if (parts.length != 4) {
+      scanning = false;
+      return;
+    }
+    final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
+    final ips = <String>[];
+    for (int i = 1; i <= 254; i++) {
+      final ip = '$prefix.$i';
+      if (ip != localIp) ips.add(ip);
+    }
+
+    int index = 0;
+    Future<void> worker() async {
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(milliseconds: 250);
+      client.idleTimeout = const Duration(seconds: 1);
+      while (index < ips.length) {
+        final ip = ips[index++];
+        for (final port in [8080, 8081, 8082, 8088]) {
+          if (cancelRequested) break;
+          try {
+            final req = await client.getUrl(Uri.parse('http://$ip:$port/ping'));
+            final resp =
+                await req.close().timeout(const Duration(milliseconds: 350));
+            final body = await utf8.decoder
+                .bind(resp)
+                .join()
+                .timeout(const Duration(milliseconds: 350));
+            if (resp.statusCode == 200 && body.contains('"app":"lanjet"')) {
+              final map = jsonDecode(body) as Map<String, dynamic>;
+              final name = (map['name'] as String?) ?? 'Device $ip';
+              final p = (map['port'] as num?)?.toInt() ?? port;
+              final platform = (map['platform'] as String?) ?? '';
+              if (mounted && ip != localIp) {
+                setState(() {
+                  peers[ip] = Peer(
+                    name: name,
+                    ip: ip,
+                    port: p,
+                    platform: platform,
+                  );
+                });
+              }
+              break;
+            }
+          } catch (_) {}
+        }
+      }
+      client.close(force: true);
+    }
+
+    await Future.wait(List.generate(70, (_) => worker()));
+    scanning = false;
+    if (!silent && mounted) {
+      addLog('Scan done. Devices found: ${peers.length}');
+    }
   }
 
   Future<void> chooseReceiveFolder() async {
@@ -455,6 +696,23 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  Future<int> fetchServerOffset(
+    HttpClient client,
+    String host,
+    int port,
+    String qName,
+    String qFrom,
+  ) async {
+    final headUri = Uri.parse(
+      'http://$host:$port/upload?name=$qName&fromName=$qFrom',
+    );
+    final headReq = await client.headUrl(headUri);
+    final headResp = await headReq.close();
+    final val = int.tryParse(headResp.headers.value('x-offset') ?? '0') ?? 0;
+    await headResp.drain<void>();
+    return val;
+  }
+
   Future<void> sendTo(String host, int port) async {
     final path = selectedFile;
     final cleanHost = host.trim();
@@ -467,19 +725,23 @@ class _HomePageState extends State<HomePage> {
       return;
     }
 
+    cancelRequested = false;
+    lastCompleted = false;
+
     setState(() {
       sending = true;
       receiving = false;
-      lastCompleted = false;
       progress = 0;
       speedMb = 0;
-      transferStatus = 'Sending to $cleanHost:$port from $deviceName ...';
+      transferStatus = 'Connecting to $cleanHost:$port ...';
     });
 
-    await WakelockPlus.enable();
+    await _acquireLocks();
 
     final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 10);
+      ..connectionTimeout = const Duration(seconds: 15);
+    client.idleTimeout = const Duration(minutes: 10);
+    activeSendClient = client;
 
     try {
       final file = File(path);
@@ -488,34 +750,23 @@ class _HomePageState extends State<HomePage> {
       final qName = Uri.encodeQueryComponent(name);
       final qFrom = Uri.encodeQueryComponent(deviceName);
 
-      final headUri = Uri.parse(
-        'http://$cleanHost:$port/upload?name=$qName&fromName=$qFrom',
+      var offset = await fetchServerOffset(
+        client,
+        cleanHost,
+        port,
+        qName,
+        qFrom,
       );
-      final headReq = await client.headUrl(headUri);
-      final headResp = await headReq.close();
-      var offset = int.tryParse(headResp.headers.value('x-offset') ?? '0') ?? 0;
-      await headResp.drain<void>();
-
       if (offset < 0 || offset > total) offset = 0;
 
+      bool hashValid = offset == 0;
       final digestSink = DigestSink();
       final hashSink = sha256.startChunkedConversion(digestSink);
 
       final raf = await file.open();
-      if (offset > 0) {
-        await raf.setPosition(0);
-        var remaining = offset;
-        while (remaining > 0) {
-          final n = remaining > 1048576 ? 1048576 : remaining;
-          final bytes = await raf.read(n);
-          if (bytes.isEmpty) break;
-          hashSink.add(bytes);
-          remaining -= bytes.length;
-        }
-      }
       await raf.setPosition(offset);
 
-      const chunkSize = 8 * 1024 * 1024;
+      const chunkSize = 2 * 1024 * 1024;
       final sw = Stopwatch()..start();
       var runBytes = 0;
 
@@ -539,23 +790,67 @@ class _HomePageState extends State<HomePage> {
       }
 
       while (offset < total) {
-        final toRead =
-            (total - offset) < chunkSize ? (total - offset) : chunkSize;
+        if (cancelRequested) {
+          throw Exception('Cancelled by user');
+        }
+
+        final toRead = min(chunkSize, total - offset);
         final bytes = await raf.read(toRead);
         if (bytes.isEmpty) break;
 
-        hashSink.add(bytes);
-        final chunkStart = offset;
-        offset += bytes.length;
-        runBytes += bytes.length;
+        if (hashValid) {
+          hashSink.add(bytes);
+        }
 
+        final chunkStart = offset;
+        final isFinal = chunkStart + bytes.length >= total;
         String? finalHash;
-        if (offset >= total) {
+        if (isFinal && hashValid) {
           hashSink.close();
           finalHash = digestSink.value?.toString();
         }
 
-        await postChunk(chunkStart, bytes, finalHash);
+        bool chunkSent = false;
+        int attempts = 0;
+
+        while (!chunkSent) {
+          if (cancelRequested) {
+            throw Exception('Cancelled by user');
+          }
+          try {
+            await postChunk(chunkStart, bytes, finalHash);
+            chunkSent = true;
+          } catch (e) {
+            attempts++;
+            if (cancelRequested) {
+              throw Exception('Cancelled by user');
+            }
+            if (attempts >= 4) {
+              rethrow;
+            }
+            hashValid = false;
+            await Future.delayed(Duration(milliseconds: 500 * attempts));
+            final serverOffset = await fetchServerOffset(
+              client,
+              cleanHost,
+              port,
+              qName,
+              qFrom,
+            );
+            if (serverOffset == chunkStart + bytes.length) {
+              chunkSent = true;
+            } else if (serverOffset != chunkStart) {
+              offset = serverOffset;
+              await raf.setPosition(offset);
+              throw Exception(
+                'Offset changed on receiver to $serverOffset; retrying next Send/run',
+              );
+            }
+          }
+        }
+
+        offset = chunkStart + bytes.length;
+        runBytes += bytes.length;
 
         final sec = sw.elapsedMilliseconds / 1000.0;
         if (sec > 0 && mounted) {
@@ -566,12 +861,6 @@ class _HomePageState extends State<HomePage> {
                 'Sending to $cleanHost:$port: $name ${(progress * 100).toStringAsFixed(1)}%';
           });
         }
-      }
-
-      if (offset >= total && digestSink.value == null) {
-        hashSink.close();
-        final finalHash = digestSink.value?.toString();
-        await postChunk(total, const [], finalHash);
       }
 
       await raf.close();
@@ -585,6 +874,9 @@ class _HomePageState extends State<HomePage> {
           transferStatus =
               'Sent successfully: $name to $cleanHost:$port from $deviceName';
         });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Sent: $name')),
+        );
       }
       addLog('Sent to $cleanHost:$port: $name');
     } catch (e) {
@@ -592,13 +884,43 @@ class _HomePageState extends State<HomePage> {
         setState(() {
           sending = false;
           lastCompleted = false;
-          transferStatus = 'Send error: $e';
+          progress = 0;
+          speedMb = 0;
+          transferStatus = cancelRequested
+              ? 'Send cancelled by user (partial saved on receiver for resume)'
+              : 'Send error: $e';
         });
       }
-      addLog('Send error to $cleanHost:$port: $e');
+      addLog(
+        cancelRequested
+            ? 'Send cancelled: $path'
+            : 'Send error to $cleanHost:$port: $e',
+      );
     } finally {
+      activeSendClient = null;
       client.close(force: true);
     }
+  }
+
+  void cancelTransfer() {
+    cancelRequested = true;
+    cancelReceiving = true;
+    activeSendClient?.close(force: true);
+    receiveIdleTimer?.cancel();
+    if (mounted) {
+      setState(() {
+        if (sending) {
+          sending = false;
+          transferStatus = 'Send cancelled by user (partial saved on receiver)';
+        }
+        if (receiving) {
+          receiving = false;
+          incomingProgress = 0;
+          transferStatus = 'Receive cancelled by user (partial saved)';
+        }
+      });
+    }
+    addLog('Cancelled by user');
   }
 
   void sendManual() {
@@ -619,14 +941,14 @@ class _HomePageState extends State<HomePage> {
     if (mounted) {
       setState(() {
         logs.insert(0, '[$ts] $message');
-        if (logs.length > 8) logs.removeLast();
+        if (logs.length > 10) logs.removeLast();
       });
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final bool completedGreen = lastCompleted && !sending;
+    final bool completedGreen = lastCompleted && !sending && !receiving;
     final double activeProgress = receiving ? incomingProgress : progress;
 
     return Scaffold(
@@ -663,7 +985,11 @@ class _HomePageState extends State<HomePage> {
               ),
               TextButton(
                 onPressed: restartServer,
-                child: const Text('Restart Receiver'),
+                child: const Text('Restart'),
+              ),
+              TextButton(
+                onPressed: () => scanLan(silent: false),
+                child: const Text('Scan LAN'),
               ),
             ],
           ),
@@ -684,17 +1010,30 @@ class _HomePageState extends State<HomePage> {
             ),
           ),
           const Divider(),
-          Text(
-            transferStatus,
-            style: TextStyle(
-              fontWeight: FontWeight.bold,
-              color: transferStatus.startsWith('Sent successfully') ||
-                      transferStatus.startsWith('Received from')
-                  ? Colors.greenAccent
-                  : transferStatus.startsWith('Send error') ||
-                          transferStatus.contains('mismatch')
-                      ? Colors.redAccent
-                      : null,
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: completedGreen
+                  ? Colors.green.withValues(alpha: 0.2)
+                  : (transferStatus.startsWith('Send error') ||
+                          transferStatus.startsWith('Receive interrupted') ||
+                          transferStatus.contains('mismatch'))
+                      ? Colors.red.withValues(alpha: 0.2)
+                      : Colors.blueGrey.withValues(alpha: 0.2),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Text(
+              transferStatus,
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                color: completedGreen
+                    ? Colors.greenAccent
+                    : (transferStatus.startsWith('Send error') ||
+                            transferStatus.startsWith('Receive interrupted') ||
+                            transferStatus.contains('mismatch'))
+                        ? Colors.redAccent
+                        : Colors.white,
+              ),
             ),
           ),
           const SizedBox(height: 8),
@@ -705,6 +1044,10 @@ class _HomePageState extends State<HomePage> {
                 style: TextStyle(fontWeight: FontWeight.bold),
               ),
               const Spacer(),
+              TextButton(
+                onPressed: () => scanLan(silent: false),
+                child: const Text('Scan'),
+              ),
               TextButton(
                 onPressed: () {
                   setState(() {
@@ -725,11 +1068,15 @@ class _HomePageState extends State<HomePage> {
           ),
           if (showDevices) ...[
             if (peers.isEmpty)
-              const Text('None yet (same Wi-Fi, keep app open)'),
+              const Text('None yet (same Wi-Fi, keep app open, press Scan)'),
             ...peers.values.map(
               (peer) => ListTile(
                 dense: true,
-                title: Text(peer.name),
+                title: Text(
+                  peer.platform.isNotEmpty
+                      ? '${peer.name} (${peer.platform})'
+                      : peer.name,
+                ),
                 subtitle: Text('${peer.ip}:${peer.port}'),
                 trailing: const Icon(Icons.send),
                 onTap: () {
@@ -756,9 +1103,26 @@ class _HomePageState extends State<HomePage> {
             ),
           ),
           const SizedBox(height: 8),
-          ElevatedButton(
-            onPressed: sending ? null : sendManual,
-            child: const Text('Send'),
+          Row(
+            children: [
+              Expanded(
+                child: ElevatedButton(
+                  onPressed: (sending || receiving) ? null : sendManual,
+                  child: const Text('Send'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (sending || receiving)
+                Expanded(
+                  child: ElevatedButton(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.redAccent,
+                    ),
+                    onPressed: cancelTransfer,
+                    child: const Text('Cancel'),
+                  ),
+                ),
+            ],
           ),
           const SizedBox(height: 16),
           LinearProgressIndicator(
