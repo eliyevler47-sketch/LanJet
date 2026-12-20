@@ -1,0 +1,58 @@
+name: build-lanjet
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Scaffold android
+        run: |
+          flutter create --org com.lanjet --project-name lanjet --platforms=android tmp_scaffold
+          cp -r tmp_scaffold/android ./android
+          python3 - <<'PY'
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = open(p).read()
+          perms = '''
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+              <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+          '''
+          if 'usesCleartextTraffic' not in s:
+              s = s.replace('<application', perms + '\n    <application android:usesCleartextTraffic="true"')
+          open(p, 'w').write(s)
+          PY
+      - run: flutter pub get
+      - run: flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lanjet-android-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Scaffold windows
+        run: |
+          flutter create --org com.lanjet --project-name lanjet --platforms=windows tmp_scaffold
+          Copy-Item -Recurse -Force tmp_scaffold\windows .\windows
+      - run: flutter pub get
+      - run: flutter build windows --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lanjet-windows-exe
+          path: build/windows/x64/runner/Release/
