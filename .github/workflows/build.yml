@@ -65,7 +65,7 @@ jobs:
               'android.permission.ACCESS_LOCAL_NETWORK',
           ]
           for perm in perms:
-              if f'android.permission.{perm.split(".")[-1]}' not in s and perm not in s:
+              if perm not in s:
                   extra = ' android:usesPermissionFlags="neverForLocation"' if perm.endswith('NEARBY_WIFI_DEVICES') else ''
                   s = s.replace('<application', f'<uses-permission android:name="{perm}"{extra}/>\n    <application', 1)
 
