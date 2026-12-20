@@ -18,6 +18,14 @@ jobs:
           flutter create --org com.lanjet --project-name lanjet --platforms=android tmp_scaffold
           cp -r tmp_scaffold/android ./android
           python3 - <<'PY'
+          # 1) build.gradle-də compileSdk-ni 36 et
+          p = 'android/app/build.gradle'
+          s = open(p).read()
+          s = s.replace('compileSdk flutter.compileSdkVersion', 'compileSdk 36')
+          s = s.replace('compileSdk = flutter.compileSdkVersion', 'compileSdk = 36')
+          open(p, 'w').write(s)
+
+          # 2) AndroidManifest-ə icazələri və cleartext trafik əlavə et
           p = 'android/app/src/main/AndroidManifest.xml'
           s = open(p).read()
           perms = '''
