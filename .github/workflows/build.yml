@@ -18,7 +18,7 @@ jobs:
           flutter create --org com.lanjet --project-name lanjet --platforms=android tmp_scaffold
           cp -r tmp_scaffold/android ./android
       - run: flutter pub get
-      - name: Patch Android SDK and Manifest
+      - name: Patch Android SDK, Manifest and Locks
         run: |
           python3 - <<'PY'
           import os, re, glob
@@ -58,6 +58,7 @@ jobs:
               'android.permission.INTERNET',
               'android.permission.ACCESS_NETWORK_STATE',
               'android.permission.ACCESS_WIFI_STATE',
+              'android.permission.CHANGE_WIFI_STATE',
               'android.permission.CHANGE_WIFI_MULTICAST_STATE',
               'android.permission.WAKE_LOCK',
               'android.permission.FOREGROUND_SERVICE',
@@ -72,6 +73,81 @@ jobs:
           if 'usesCleartextTraffic' not in s:
               s = s.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
           open(p, 'w').write(s)
+
+          kt = 'android/app/src/main/kotlin/com/lanjet/lanjet/MainActivity.kt'
+          os.makedirs(os.path.dirname(kt), exist_ok=True)
+          main_kt = '''package com.lanjet.lanjet
+
+import android.content.Context
+import android.net.wifi.WifiManager
+import android.os.PowerManager
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+
+class MainActivity : FlutterActivity() {
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "lanjet/locks")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "acquire" -> {
+                        acquireLocks()
+                        result.success(true)
+                    }
+                    "release" -> {
+                        releaseLocks()
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun acquireLocks() {
+        try {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LanJet::WakeLock")
+                wakeLock?.setReferenceCounted(false)
+            }
+            if (wakeLock?.isHeld == false) wakeLock?.acquire(60 * 60 * 1000L)
+        } catch (_: Exception) {}
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            if (wifiLock == null) {
+                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "LanJet::WifiLock")
+                wifiLock?.setReferenceCounted(false)
+            }
+            if (wifiLock?.isHeld == false) wifiLock?.acquire()
+        } catch (_: Exception) {}
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            if (multicastLock == null) {
+                multicastLock = wm.createMulticastLock("LanJet::MulticastLock")
+                multicastLock?.setReferenceCounted(false)
+            }
+            if (multicastLock?.isHeld == false) multicastLock?.acquire()
+        } catch (_: Exception) {}
+    }
+
+    private fun releaseLocks() {
+        try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
+        try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Exception) {}
+        try { if (multicastLock?.isHeld == true) multicastLock?.release() } catch (_: Exception) {}
+    }
+
+    override fun onDestroy() {
+        releaseLocks()
+        super.onDestroy()
+    }
+}
+'''
+          open(kt, 'w').write(main_kt)
           PY
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
