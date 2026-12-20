@@ -23,7 +23,6 @@ jobs:
           python3 - <<'PY'
           import os, re, glob
 
-          # 1) App build.gradle / build.gradle.kts -> compileSdk 36
           candidates = ['android/app/build.gradle', 'android/app/build.gradle.kts']
           app_gradle = next((p for p in candidates if os.path.exists(p)), None)
           if not app_gradle:
@@ -37,7 +36,6 @@ jobs:
           s = re.sub(r'compileSdkVersion\s+\d+', 'compileSdkVersion 36', s)
           open(app_gradle, 'w').write(s)
 
-          # 2) Bütün plaginlərin öz build.gradle fayllarında compileSdk 36
           home = os.path.expanduser('~')
           patterns = [
               f'{home}/.pub-cache/hosted/pub.dev/*/android/build.gradle',
@@ -54,19 +52,23 @@ jobs:
                   if c2 != c:
                       open(path, 'w').write(c2)
 
-          # 3) AndroidManifest icazələr və cleartext
           p = 'android/app/src/main/AndroidManifest.xml'
           s = open(p).read()
-          perms = '''
-              <uses-permission android:name="android.permission.INTERNET"/>
-              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
-              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
-              <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
-              <uses-permission android:name="android.permission.WAKE_LOCK"/>
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
-          '''
-          if 'android.permission.INTERNET' not in s:
-              s = s.replace('<application', perms + '\n    <application', 1)
+          perms = [
+              'android.permission.INTERNET',
+              'android.permission.ACCESS_NETWORK_STATE',
+              'android.permission.ACCESS_WIFI_STATE',
+              'android.permission.CHANGE_WIFI_MULTICAST_STATE',
+              'android.permission.WAKE_LOCK',
+              'android.permission.FOREGROUND_SERVICE',
+              'android.permission.NEARBY_WIFI_DEVICES',
+              'android.permission.ACCESS_LOCAL_NETWORK',
+          ]
+          for perm in perms:
+              if f'android.permission.{perm.split(".")[-1]}' not in s and perm not in s:
+                  extra = ' android:usesPermissionFlags="neverForLocation"' if perm.endswith('NEARBY_WIFI_DEVICES') else ''
+                  s = s.replace('<application', f'<uses-permission android:name="{perm}"{extra}/>\n    <application', 1)
+
           if 'usesCleartextTraffic' not in s:
               s = s.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
           open(p, 'w').write(s)
