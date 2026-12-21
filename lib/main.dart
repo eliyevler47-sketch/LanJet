@@ -84,13 +84,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String deviceName = 'LanJet';
   String serverStatus = 'Starting server...';
   String receiveDir = '';
+  String prefsFilePath = '';
   String? selectedFile;
   String? lastSendHost;
   int? lastSendPort;
   bool interruptedByBackground = false;
   bool userCancelledSend = false;
 
-  // Small-file IDM bypass threshold (default 50 MB, max 70 MB)
   double smallFileThresholdMb = 50;
   double smallFileSpeedCapMb = 12;
 
@@ -213,6 +213,42 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _savePrefs() async {
+    if (prefsFilePath.isEmpty) return;
+    try {
+      final f = File(prefsFilePath);
+      await f.writeAsString(jsonEncode({
+        'receiveDir': receiveDir,
+        'smallFileThresholdMb': smallFileThresholdMb,
+        'smallFileSpeedCapMb': smallFileSpeedCapMb,
+      }));
+    } catch (_) {}
+  }
+
+  Future<void> _loadPrefs() async {
+    if (prefsFilePath.isEmpty) return;
+    try {
+      final f = File(prefsFilePath);
+      if (!await f.exists()) return;
+      final data = jsonDecode(await f.readAsString()) as Map<String, dynamic>;
+      final savedDir = (data['receiveDir'] as String?) ?? '';
+      if (savedDir.isNotEmpty) {
+        final d = Directory(savedDir);
+        if (await d.exists()) {
+          receiveDir = savedDir;
+        }
+      }
+      final thresh = (data['smallFileThresholdMb'] as num?)?.toDouble();
+      if (thresh != null) {
+        smallFileThresholdMb = thresh.clamp(1, _maxSmallFileThresholdMb);
+      }
+      final cap = (data['smallFileSpeedCapMb'] as num?)?.toDouble();
+      if (cap != null) {
+        smallFileSpeedCapMb = cap.clamp(2, 25);
+      }
+    } catch (_) {}
+  }
+
   Future<void> initApp() async {
     localIp = await getLocalIp();
 
@@ -230,17 +266,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     deviceName = rawName;
     nameController.text = deviceName;
 
+    final appDoc = await getApplicationDocumentsDirectory();
+    prefsFilePath = '${appDoc.path}${Platform.pathSeparator}lanjet_prefs.json';
+
     Directory? dir;
     if (Platform.isAndroid) {
       try {
         dir = await getExternalStorageDirectory();
       } catch (_) {}
     }
-    dir ??= await getApplicationDocumentsDirectory();
+    dir ??= appDoc;
 
     final recv = Directory('${dir.path}${Platform.pathSeparator}LanJetReceived');
     await recv.create(recursive: true);
     receiveDir = recv.path;
+
+    await _loadPrefs();
 
     if (mounted) setState(() {});
 
@@ -732,17 +773,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       await testFile.writeAsString('ok');
       await testFile.delete();
 
+      receiveDir = path;
+      await _savePrefs();
+
       if (mounted) {
         setState(() {
-          receiveDir = path;
-          receiveStatus = 'Save folder: $path';
+          receiveStatus = 'Save folder saved: $path';
         });
       }
-      addLog('Save folder changed: $path');
+      addLog('Save folder saved: $path');
     } catch (e) {
       if (mounted) {
-        setState(() => receiveStatus = 'Folder not writable: $e');
+        setState(() => receiveStatus = 'Folder not writable directly: $e');
       }
+      addLog('Folder error (kept previous): $e');
     }
   }
 
@@ -1209,7 +1253,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             label: '${smallFileThresholdMb.round()} MB',
             onChanged: sending
                 ? null
-                : (v) => setState(() => smallFileThresholdMb = v),
+                : (v) {
+                    setState(() => smallFileThresholdMb = v);
+                    unawaited(_savePrefs());
+                  },
           ),
           Text(
             'Small file speed cap: ${smallFileSpeedCapMb.round()} MB/s',
@@ -1223,7 +1270,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             label: '${smallFileSpeedCapMb.round()} MB/s',
             onChanged: sending
                 ? null
-                : (v) => setState(() => smallFileSpeedCapMb = v),
+                : (v) {
+                    setState(() => smallFileSpeedCapMb = v);
+                    unawaited(_savePrefs());
+                  },
           ),
           const Divider(),
           Row(
