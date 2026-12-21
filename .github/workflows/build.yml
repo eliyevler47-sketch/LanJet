@@ -158,24 +158,24 @@ jobs:
           with open(kt, 'w') as f:
               f.write(main_kt)
 
-          # Gradle init script: route Maven Central through Google mirror and add Aliyun as fallback.
+          # Gradle init script: only patch settings-level repositories, NOT allprojects.
           init_dir = os.path.expanduser('~/.gradle/init.d')
           os.makedirs(init_dir, exist_ok=True)
           init_script = '''
           def mirror = "https://maven-central.storage-download.googleapis.com/maven2/"
           def aliyun = "https://maven.aliyun.com/repository/public/"
-          allprojects {
-              repositories {
-                  maven { url mirror }
-                  maven { url aliyun }
-              }
-          }
           settingsEvaluated { settings ->
               settings.pluginManagement {
                   repositories {
                       maven { url mirror }
                       maven { url aliyun }
                       gradlePluginPortal()
+                  }
+              }
+              settings.dependencyResolutionManagement {
+                  repositories {
+                      maven { url mirror }
+                      maven { url aliyun }
                   }
               }
           }
@@ -192,6 +192,8 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    env:
+      CMAKE_GENERATOR: 'Visual Studio 17 2022'
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
@@ -205,7 +207,7 @@ jobs:
           Copy-Item -Recurse -Force tmp_scaffold\windows .\windows
           Remove-Item -Recurse -Force tmp_scaffold
       - run: flutter pub get
-      - name: Patch Windows CMake generator to VS 2022
+      - name: Force CMake generator to VS 2022
         shell: pwsh
         run: |
           $cmake = "windows\CMakeLists.txt"
