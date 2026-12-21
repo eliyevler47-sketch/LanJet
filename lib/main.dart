@@ -75,7 +75,8 @@ class _HomePageState extends State<HomePage> {
   static const MethodChannel _lockChannel = MethodChannel('lanjet/locks');
   static const int _udpPort = 53318;
   static const String _multicastGroup = '224.0.0.167';
-  static const Duration _stallTimeout = Duration(seconds: 8);
+  static const Duration _stallTimeout = Duration(seconds: 15);
+  static const int _chunkSize = 2 * 1024 * 1024;
 
   HttpServer? server;
   int serverPort = 8080;
@@ -252,12 +253,13 @@ class _HomePageState extends State<HomePage> {
           candidatePort,
         );
         bound.autoCompress = false;
+        bound.idleTimeout = const Duration(seconds: 120);
         server = bound;
         serverPort = candidatePort;
 
         bound.listen(
           handleRequest,
-          onError: (e) {
+          onError: (Object e) {
             if (mounted) {
               setState(() => serverStatus = 'Server stream error: $e');
             }
@@ -305,19 +307,29 @@ class _HomePageState extends State<HomePage> {
     return digest.toString();
   }
 
+  Future<void> _safeCloseResponse(HttpRequest req) async {
+    try {
+      await req.response.close();
+    } catch (_) {}
+  }
+
   Future<void> _reply(HttpRequest req, int code, {int? offset}) async {
-    req.response.statusCode = code;
-    if (offset != null) {
-      req.response.headers.set('X-Offset', offset.toString());
-      req.response.headers.contentType = ContentType.json;
-      req.response.write(jsonEncode({'offset': offset}));
-    }
-    await req.response.close();
+    try {
+      req.response.statusCode = code;
+      if (offset != null) {
+        req.response.headers.set('X-Offset', offset.toString());
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(jsonEncode({'offset': offset}));
+      }
+    } catch (_) {}
+    await _safeCloseResponse(req);
   }
 
   /// Reads the unused body first so the sender can receive the status code.
   Future<void> _reject(HttpRequest req, int code, {int? offset}) async {
-    await req.timeout(_stallTimeout).drain<void>();
+    try {
+      await req.timeout(_stallTimeout).drain<void>();
+    } catch (_) {}
     await _reply(req, code, offset: offset);
   }
 
@@ -327,6 +339,7 @@ class _HomePageState extends State<HomePage> {
   void _endReceive(String status) {
     receiveIdleTimer?.cancel();
     receiving = false;
+    sessionKey = null;
     if (mounted) {
       setState(() {
         receiveProgress = 0;
@@ -362,7 +375,7 @@ class _HomePageState extends State<HomePage> {
           'port': serverPort,
           'platform': Platform.operatingSystem,
         }));
-        await req.response.close();
+        await _safeCloseResponse(req);
         return;
       }
 
@@ -389,13 +402,14 @@ class _HomePageState extends State<HomePage> {
       if (req.method == 'HEAD') {
         final len = await partFile.exists() ? await partFile.length() : 0;
         req.response.headers.set('X-Offset', len.toString());
-        await req.response.close();
+        await _safeCloseResponse(req);
         return;
       }
 
       await _handleChunk(req, safeName, fromName, finalPath, partFile);
     } catch (e) {
       addLog('Request error: $e');
+      await _safeCloseResponse(req);
     }
   }
 
@@ -516,6 +530,7 @@ class _HomePageState extends State<HomePage> {
       await partFile.rename(finalPath);
       completedUploads[key] = '$total|$expectedHash';
       receiving = false;
+      sessionKey = null;
       if (mounted) {
         setState(() {
           receiveProgress = 1;
@@ -528,9 +543,7 @@ class _HomePageState extends State<HomePage> {
       await _reply(req, 200, offset: newLen);
     } catch (e) {
       _endReceive('Receive error: $e (partial saved for resume)');
-      try {
-        await _reply(req, 500);
-      } catch (_) {}
+      await _reply(req, 500);
     } finally {
       try {
         await raf?.close();
@@ -621,19 +634,19 @@ class _HomePageState extends State<HomePage> {
     int index = 0;
     Future<void> worker() async {
       final client = HttpClient()
-        ..connectionTimeout = const Duration(milliseconds: 250);
-      client.idleTimeout = const Duration(seconds: 1);
+        ..connectionTimeout = const Duration(milliseconds: 300)
+        ..idleTimeout = const Duration(seconds: 1);
       while (index < ips.length) {
         final ip = ips[index++];
         for (final port in [8080, 8081, 8082, 8088]) {
           try {
             final req = await client.getUrl(Uri.parse('http://$ip:$port/ping'));
             final resp =
-                await req.close().timeout(const Duration(milliseconds: 350));
+                await req.close().timeout(const Duration(milliseconds: 450));
             final body = await utf8.decoder
                 .bind(resp)
                 .join()
-                .timeout(const Duration(milliseconds: 350));
+                .timeout(const Duration(milliseconds: 450));
             if (resp.statusCode == 200 && body.contains('"app":"lanjet"')) {
               final map = jsonDecode(body) as Map<String, dynamic>;
               if (mounted) {
@@ -654,7 +667,7 @@ class _HomePageState extends State<HomePage> {
       client.close(force: true);
     }
 
-    await Future.wait(List.generate(50, (_) => worker()));
+    await Future.wait(List.generate(40, (_) => worker()));
     scanning = false;
     if (!silent) addLog('Scan done. Devices found: ${peers.length}');
   }
@@ -707,14 +720,16 @@ class _HomePageState extends State<HomePage> {
   HttpClient _newSendClient() {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 15)
-      ..idleTimeout = const Duration(minutes: 5);
+      ..idleTimeout = const Duration(seconds: 30)
+      ..maxConnectionsPerHost = 2;
     activeSendClient = client;
     return client;
   }
 
   Future<int> fetchServerOffset(HttpClient client, Uri base) async {
-    const limit = Duration(seconds: 10);
+    const limit = Duration(seconds: 12);
     final head = await client.headUrl(base);
+    head.headers.set(HttpHeaders.connectionHeader, 'close');
     final resp = await head.close().timeout(limit);
     final value = int.tryParse(resp.headers.value('x-offset') ?? '0') ?? 0;
     await resp.drain<void>().timeout(limit);
@@ -736,12 +751,11 @@ class _HomePageState extends State<HomePage> {
       '$base&offset=$startOffset&total=$total'
       '${finalHash != null ? '&sha256=$finalHash' : ''}',
     );
-    // The last request also waits for the receiver to verify the file.
     final limit = finalHash != null
         ? const Duration(minutes: 10)
-        : const Duration(seconds: 30);
+        : const Duration(seconds: 60);
     final post = await client.postUrl(uri);
-    post.headers.set(HttpHeaders.connectionHeader, 'keep-alive');
+    post.headers.set(HttpHeaders.connectionHeader, 'close');
     post.contentLength = bytes.length;
     if (bytes.isNotEmpty) post.add(bytes);
     final resp = await post.close().timeout(limit);
@@ -815,7 +829,6 @@ class _HomePageState extends State<HomePage> {
       String? fullHash;
 
       raf = await file.open();
-      const chunkSize = 1024 * 1024;
       final sw = Stopwatch()..start();
       var runBytes = 0;
       var errors = 0;
@@ -825,7 +838,8 @@ class _HomePageState extends State<HomePage> {
         _checkCancel();
         final start = offset;
         await raf.setPosition(start);
-        final bytes = await raf.read(math.min<int>(chunkSize, total - start));
+        final bytes =
+            await raf.read(math.min<int>(_chunkSize, total - start));
         if (bytes.isEmpty && start < total) {
           throw TransferStopped('Unexpected EOF reading file at $start');
         }
@@ -840,7 +854,6 @@ class _HomePageState extends State<HomePage> {
             hashSink.close();
             fullHash = digestSink.value.toString();
           } else {
-            // Resumed transfer: hash the whole file from disk.
             _setSendStatus('Computing checksum of $name ...');
             fullHash = await hashFile(file);
             _checkCancel();
@@ -871,13 +884,13 @@ class _HomePageState extends State<HomePage> {
           }
         } on TransferStopped {
           rethrow;
-        } catch (e) {
+        } catch (_) {
           _checkCancel();
-          if (++errors > 40) rethrow;
-          _setSendStatus('Reconnecting ($errors/40) ...');
+          if (++errors > 60) rethrow;
+          _setSendStatus('Reconnecting ($errors/60) ...');
           client.close(force: true);
           await Future.delayed(
-            Duration(milliseconds: math.min<int>(2000, 300 * errors)),
+            Duration(milliseconds: math.min<int>(3000, 400 * errors)),
           );
           _checkCancel();
           client = _newSendClient();
