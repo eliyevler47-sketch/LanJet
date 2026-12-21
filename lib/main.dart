@@ -60,6 +60,7 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   static const MethodChannel _lockChannel = MethodChannel('lanjet/locks');
+  static const MethodChannel _safChannel = MethodChannel('lanjet/saf');
   static const int _udpPort = 53318;
   static const String _multicastGroup = '224.0.0.167';
   static const Duration _stallTimeout = Duration(seconds: 25);
@@ -67,7 +68,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   static const int _chunkSize = 8 * 1024 * 1024;
   static const int _maxSendWorkers = 2;
   static const int _maxReceiveUploads = 2;
-  static const double _maxSmallFileThresholdMb = 70;
 
   HttpServer? server;
   int serverPort = 8080;
@@ -84,6 +84,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String deviceName = 'LanJet';
   String serverStatus = 'Starting server...';
   String receiveDir = '';
+  String safTreeUri = '';
   String prefsFilePath = '';
   String? selectedFile;
   String? lastSendHost;
@@ -91,8 +92,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool interruptedByBackground = false;
   bool userCancelledSend = false;
 
-  double smallFileThresholdMb = 50;
-  double smallFileSpeedCapMb = 12;
+  double sendSpeedLimitMb = 0;
+  DateTime _rateWindowStart = DateTime.now();
+  int _rateWindowBytes = 0;
 
   bool showDevices = true;
   bool scanning = false;
@@ -219,8 +221,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       final f = File(prefsFilePath);
       await f.writeAsString(jsonEncode({
         'receiveDir': receiveDir,
-        'smallFileThresholdMb': smallFileThresholdMb,
-        'smallFileSpeedCapMb': smallFileSpeedCapMb,
+        'safTreeUri': safTreeUri,
+        'sendSpeedLimitMb': sendSpeedLimitMb,
       }));
     } catch (_) {}
   }
@@ -238,15 +240,46 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           receiveDir = savedDir;
         }
       }
-      final thresh = (data['smallFileThresholdMb'] as num?)?.toDouble();
-      if (thresh != null) {
-        smallFileThresholdMb = thresh.clamp(1, _maxSmallFileThresholdMb);
-      }
-      final cap = (data['smallFileSpeedCapMb'] as num?)?.toDouble();
-      if (cap != null) {
-        smallFileSpeedCapMb = cap.clamp(2, 25);
+      safTreeUri = (data['safTreeUri'] as String?) ?? '';
+      final limit = (data['sendSpeedLimitMb'] as num?)?.toDouble();
+      if (limit != null) {
+        sendSpeedLimitMb = limit.clamp(0, 100);
       }
     } catch (_) {}
+  }
+
+  Future<void> chooseSafFolder() async {
+    if (!Platform.isAndroid || receiving) return;
+    try {
+      final uri = await _safChannel.invokeMethod<String>('pickFolderUri');
+      if (uri == null || uri.isEmpty) return;
+      safTreeUri = uri;
+      await _savePrefs();
+      if (mounted) {
+        setState(() => receiveStatus = 'SAF export folder linked');
+      }
+      addLog('SAF save folder linked');
+    } catch (e) {
+      addLog('SAF picker error: $e');
+    }
+  }
+
+  Future<void> _exportCompletedFile(String finalPath, String safeName) async {
+    if (!Platform.isAndroid || safTreeUri.isEmpty) return;
+    try {
+      final ok = await _safChannel.invokeMethod<bool>('exportFile', {
+        'treeUri': safTreeUri,
+        'srcPath': finalPath,
+        'fileName': safeName,
+      });
+      addLog(
+        ok == true
+            ? 'Exported to selected folder: $safeName'
+            : 'SAF export failed; kept in $receiveDir',
+      );
+    } catch (e) {
+      addLog('SAF export error: $e');
+    }
   }
 
   Future<void> initApp() async {
@@ -537,10 +570,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         curLen = 0;
       }
 
+      final sig = '$total|$expectedHash';
       if (offset == total &&
-          curLen == 0 &&
           req.contentLength == 0 &&
-          completedUploads[key] == '$total|$expectedHash') {
+          completedUploads[key] == sig &&
+          !(await partFile.exists())) {
+        receiveIdleTimer?.cancel();
+        receiving = false;
+        sessionKey = null;
+        if (mounted) {
+          setState(() {
+            receiveProgress = 1;
+            receiveSpeedMb = 0;
+            lastCompletedReceive = true;
+            receiveStatus = 'Received successfully: $safeName from $receiveFrom';
+          });
+        }
         await _reject(req, 200, offset: total);
         return;
       }
@@ -621,7 +666,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         await partFile.delete();
       }
 
-      completedUploads[key] = '$total|$expectedHash';
+      completedUploads[key] = sig;
+      receiveIdleTimer?.cancel();
+      await _exportCompletedFile(finalPath, safeName);
+
       receiving = false;
       sessionKey = null;
       if (mounted) {
@@ -834,6 +882,28 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     return value;
   }
 
+  Future<void> _throttleSendBytes(int bytesCount) async {
+    final limitMb = sendSpeedLimitMb;
+    if (limitMb <= 0 || bytesCount <= 0) return;
+
+    final now = DateTime.now();
+    final elapsedMs = now.difference(_rateWindowStart).inMilliseconds;
+    if (elapsedMs >= 1000) {
+      _rateWindowStart = now;
+      _rateWindowBytes = 0;
+    }
+
+    _rateWindowBytes += bytesCount;
+    final budgetBytes = limitMb * 1e6;
+    if (_rateWindowBytes > budgetBytes) {
+      final overMb = (_rateWindowBytes - budgetBytes) / 1e6;
+      final waitMs = ((overMb / limitMb) * 1000).clamp(50, 2000).round();
+      await Future.delayed(Duration(milliseconds: waitMs));
+      _rateWindowStart = DateTime.now();
+      _rateWindowBytes = 0;
+    }
+  }
+
   Future<void> postChunk(
     HttpClient client,
     Uri base,
@@ -865,6 +935,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (resp.statusCode != 200) {
       throw HttpException('HTTP ${resp.statusCode}');
     }
+    await _throttleSendBytes(bytes.length);
   }
 
   void _checkCancel() {
@@ -903,6 +974,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     userCancelledSend = false;
     interruptedByBackground = false;
     cancelSendRequested = false;
+    _rateWindowStart = DateTime.now();
+    _rateWindowBytes = 0;
 
     setState(() {
       sending = true;
@@ -919,10 +992,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
     try {
       final total = await file.length();
-      final totalMb = total / (1024 * 1024);
-      final isSmallFile = totalMb <= smallFileThresholdMb;
-      final workers = isSmallFile ? 1 : _maxSendWorkers;
-      final chunkSize = isSmallFile ? 512 * 1024 : _chunkSize;
+      final workers = total > 32 * 1024 * 1024 ? _maxSendWorkers : 1;
 
       final name = path.split(Platform.pathSeparator).last;
       final base = Uri.parse(
@@ -940,7 +1010,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       int claimNextStart() {
         if (nextOffset >= total) return -1;
         final start = nextOffset;
-        nextOffset = math.min(total, start + chunkSize);
+        nextOffset = math.min(total, start + _chunkSize);
         return start;
       }
 
@@ -951,7 +1021,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             _checkCancel();
             final start = claimNextStart();
             if (start < 0) break;
-            final len = math.min(chunkSize, total - start);
+            final len = math.min(_chunkSize, total - start);
             await raf.setPosition(start);
             final bytes = await raf.read(len);
             if (bytes.length != len) {
@@ -962,18 +1032,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             while (true) {
               _checkCancel();
               try {
-                final chunkSw = Stopwatch()..start();
                 await postChunk(client, base, start, total, bytes, null);
-                if (isSmallFile && smallFileSpeedCapMb > 0) {
-                  final expectedMs =
-                      ((bytes.length / 1e6) / smallFileSpeedCapMb) * 1000;
-                  final remaining = expectedMs - chunkSw.elapsedMilliseconds;
-                  if (remaining > 0) {
-                    await Future.delayed(
-                      Duration(milliseconds: remaining.round()),
-                    );
-                  }
-                }
                 sentBytes = math.min(total, sentBytes + bytes.length);
                 if (mounted &&
                     DateTime.now().difference(lastUi).inMilliseconds >= 150) {
@@ -983,9 +1042,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   setState(() {
                     sendProgress = total == 0 ? 1 : sentBytes / total;
                     sendSpeedMb = sec > 0 ? (delta / 1e6) / sec : 0;
-                    sendStatus = isSmallFile
-                        ? 'Sending $name (Small/Safe): ${(sendProgress * 100).toStringAsFixed(1)}%'
-                        : 'Sending $name ($workers x 8MB): ${(sendProgress * 100).toStringAsFixed(1)}%';
+                    sendStatus =
+                        'Sending $name: ${(sendProgress * 100).toStringAsFixed(1)}%';
                   });
                 }
                 break;
@@ -1181,6 +1239,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    final limitText = sendSpeedLimitMb <= 0
+        ? 'Unlimited'
+        : '${sendSpeedLimitMb.round()} MB/s';
+
     return Scaffold(
       appBar: AppBar(title: const Text('LanJet')),
       body: ListView(
@@ -1232,48 +1294,39 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             'Save folder: $receiveDir',
             style: const TextStyle(fontSize: 12),
           ),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: TextButton(
-              onPressed: receiving ? null : chooseReceiveFolder,
-              child: const Text('Choose Save Folder'),
-            ),
+          Text(
+            'SAF folder: ${safTreeUri.isEmpty ? "Not linked" : "Linked"}',
+            style: const TextStyle(fontSize: 12),
+          ),
+          Wrap(
+            spacing: 8,
+            children: [
+              TextButton(
+                onPressed: receiving ? null : chooseReceiveFolder,
+                child: const Text('Choose Save Folder'),
+              ),
+              if (Platform.isAndroid)
+                TextButton(
+                  onPressed: receiving ? null : chooseSafFolder,
+                  child: const Text('Link SAF Folder'),
+                ),
+            ],
           ),
           const SizedBox(height: 4),
           Text(
-            'Small file IDM bypass: ${smallFileThresholdMb.round()} MB '
-            '(max $_maxSmallFileThresholdMb MB)',
+            'Send speed limit (saved): $limitText',
             style: const TextStyle(fontSize: 12),
           ),
           Slider(
-            value: smallFileThresholdMb,
-            min: 1,
-            max: _maxSmallFileThresholdMb,
-            divisions: 69,
-            label: '${smallFileThresholdMb.round()} MB',
-            onChanged: sending
-                ? null
-                : (v) {
-                    setState(() => smallFileThresholdMb = v);
-                    unawaited(_savePrefs());
-                  },
-          ),
-          Text(
-            'Small file speed cap: ${smallFileSpeedCapMb.round()} MB/s',
-            style: const TextStyle(fontSize: 12),
-          ),
-          Slider(
-            value: smallFileSpeedCapMb,
-            min: 2,
-            max: 25,
-            divisions: 23,
-            label: '${smallFileSpeedCapMb.round()} MB/s',
-            onChanged: sending
-                ? null
-                : (v) {
-                    setState(() => smallFileSpeedCapMb = v);
-                    unawaited(_savePrefs());
-                  },
+            value: sendSpeedLimitMb,
+            min: 0,
+            max: 100,
+            divisions: 100,
+            label: limitText,
+            onChanged: (v) {
+              setState(() => sendSpeedLimitMb = v);
+              unawaited(_savePrefs());
+            },
           ),
           const Divider(),
           Row(
