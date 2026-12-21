@@ -1,11 +1,6 @@
-# LanJet - fast LAN file transfer (Windows + Android)
-# Professional project manifest
-
 name: lanjet
 description: "LanJet — resumable, checksum-verified LAN file transfer for Windows and Android."
 publish_to: "none"
-
-# Semantic versioning: MAJOR.MINOR.PATCH+BUILD
 version: 1.1.0+2
 
 environment:
@@ -15,24 +10,14 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-
-  # File selection and directory picker
   file_picker: ^10.1.2
-
-  # Platform-specific storage paths (external storage on Android)
   path_provider: ^2.1.4
-
-  # Streaming SHA-256 for transfer integrity
   crypto: ^3.0.3
-
-  # Screen / CPU wake lock during active transfers
   wakelock_plus: ^1.2.8
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
-
-  # Recommended lints for production Flutter apps
   flutter_lints: ^5.0.0
 
 flutter:
