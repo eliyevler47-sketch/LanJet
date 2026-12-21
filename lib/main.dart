@@ -62,9 +62,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   static const MethodChannel _lockChannel = MethodChannel('lanjet/locks');
   static const int _udpPort = 53318;
   static const String _multicastGroup = '224.0.0.167';
-  static const Duration _stallTimeout = Duration(seconds: 15);
-  static const int _chunkSize = 4 * 1024 * 1024;
-  static const int _parallelWorkers = 2;
+  static const Duration _stallTimeout = Duration(seconds: 20);
+
+  // 2x limits (chunk size 8 MB, max 2 concurrent send/receive workers)
+  static const int _chunkSize = 8 * 1024 * 1024;
+  static const int _maxSendWorkers = 2;
+  static const int _maxReceiveUploads = 2;
 
   HttpServer? server;
   int serverPort = 8080;
@@ -447,6 +450,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         return;
       }
 
+      if (_activeUploadCount >= _maxReceiveUploads) {
+        await _reject(req, 503);
+        return;
+      }
+
       await _handleChunk(req, safeName, fromName, finalPath, partFile);
     } catch (e) {
       addLog('Request error: $e');
@@ -753,7 +761,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 10)
       ..idleTimeout = const Duration(seconds: 30)
-      ..maxConnectionsPerHost = _parallelWorkers;
+      ..maxConnectionsPerHost = _maxSendWorkers;
     _activeSendClients.add(client);
     return client;
   }
@@ -869,18 +877,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       final sw = Stopwatch()..start();
       var lastUi = DateTime.fromMillisecondsSinceEpoch(0);
 
-      final workers = total > 16 * 1024 * 1024 ? _parallelWorkers : 1;
-      final lock = Completer<void>()..complete();
-      var queueGate = lock.future;
+      final workers = total > 32 * 1024 * 1024 ? _maxSendWorkers : 1;
 
-      Future<int> reserveRange() async {
-        final completer = Completer<int>();
-        final prev = queueGate;
-        queueGate = completer.future;
-        await prev;
+      int claimNextStart() {
+        if (nextOffset >= total) return -1;
         final start = nextOffset;
         nextOffset = math.min(total, start + _chunkSize);
-        completer.complete();
         return start;
       }
 
@@ -889,8 +891,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         try {
           while (true) {
             _checkCancel();
-            final start = await reserveRange();
-            if (start >= total) break;
+            final start = claimNextStart();
+            if (start < 0) break;
             final len = math.min(_chunkSize, total - start);
             await raf.setPosition(start);
             final bytes = await raf.read(len);
@@ -912,7 +914,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   setState(() {
                     sendProgress = total == 0 ? 1 : sentBytes / total;
                     sendSpeedMb = sec > 0 ? (delta / 1e6) / sec : 0;
-                    sendStatus = 'Sending $name ($workers x turbo): '
+                    sendStatus = 'Sending $name ($workers x 8MB): '
                         '${(sendProgress * 100).toStringAsFixed(1)}%';
                   });
                 }
@@ -942,8 +944,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         }
       }
 
-      await Future.wait(List.generate(workers, (_) => workerLoop()))
-          .timeout(const Duration(minutes: 30));
+      await Future.wait(<Future<void>>[
+        for (int i = 0; i < workers; i++) workerLoop(),
+      ]);
 
       _checkCancel();
       _setSendStatus('Verifying SHA-256 checksum...');
