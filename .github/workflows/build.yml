@@ -22,6 +22,13 @@ jobs:
         with:
           channel: stable
           flutter-version: '3.35.7'
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-3.35.7-${{ hashFiles('pubspec.yaml') }}
+          restore-keys: gradle-3.35.7-
       - name: Scaffold android
         run: |
           flutter create --org com.lanjet --project-name lanjet --platforms=android tmp_scaffold
@@ -57,6 +64,26 @@ jobs:
           for name in ('build.gradle', 'build.gradle.kts'):
               for path in glob.glob(f'{cache}/hosted/pub.dev/*/android/{name}'):
                   patch_sdk(path)
+
+          # Add a Maven Central mirror next to existing mavenCentral() lines.
+          mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          files = ['android/settings.gradle.kts', 'android/build.gradle.kts']
+          root = os.environ.get('FLUTTER_ROOT')
+          if root:
+              files.append(f'{root}/packages/flutter_tools/gradle/settings.gradle.kts')
+          for path in files:
+              if not os.path.exists(path):
+                  continue
+              with open(path) as f:
+                  s = f.read()
+              if mirror in s:
+                  continue
+              s = re.sub(
+                  r'^([ \t]*)mavenCentral\(\)',
+                  lambda m: f'{m[1]}maven(url = "{mirror}")\n{m[1]}mavenCentral()',
+                  s, flags=re.M)
+              with open(path, 'w') as f:
+                  f.write(s)
 
           p = 'android/app/src/main/AndroidManifest.xml'
           with open(p) as f:
@@ -157,32 +184,15 @@ jobs:
           '''
           with open(kt, 'w') as f:
               f.write(main_kt)
-
-          init_dir = os.path.expanduser('~/.gradle/init.d')
-          os.makedirs(init_dir, exist_ok=True)
-          init_script = '''
-          def mirror = "https://maven-central.storage-download.googleapis.com/maven2/"
-          def aliyun = "https://maven.aliyun.com/repository/public/"
-          settingsEvaluated { settings ->
-              settings.pluginManagement {
-                  repositories {
-                      maven { url mirror }
-                      maven { url aliyun }
-                      gradlePluginPortal()
-                  }
-              }
-              settings.dependencyResolutionManagement {
-                  repositories {
-                      maven { url mirror }
-                      maven { url aliyun }
-                  }
-              }
-          }
-          '''
-          with open(os.path.join(init_dir, 'mirror.gradle'), 'w') as f:
-              f.write(init_script)
           PY
-      - run: flutter build apk --release
+      - name: Build APK (up to 3 attempts)
+        run: |
+          for i in 1 2 3; do
+            flutter build apk --release && exit 0
+            echo "Attempt $i failed"
+            sleep 60
+          done
+          exit 1
       - uses: actions/upload-artifact@v4
         with:
           name: lanjet-android-apk
@@ -190,33 +200,13 @@ jobs:
           if-no-files-found: error
 
   windows:
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
           flutter-version: '3.35.7'
-      - name: Patch Flutter SDK generator constant to VS 2022
-        shell: pwsh
-        run: |
-          $root = $env:FLUTTER_ROOT
-          $file = Join-Path $root "packages\flutter_tools\lib\src\windows\build_windows.dart"
-          if (-not (Test-Path $file)) {
-            Write-Error "build_windows.dart not found at $file"
-            exit 1
-          }
-          $content = Get-Content -Raw $file
-          $old = 'Visual Studio 16 2019'
-          $new = 'Visual Studio 17 2022'
-          if ($content -notmatch [regex]::Escape($new)) {
-            $content = $content -replace [regex]::Escape($old), $new
-            Set-Content -Path $file -Value $content -Encoding UTF8
-          }
-          $cache = Join-Path $root "bin\cache"
-          Remove-Item (Join-Path $cache "flutter_tools.stamp") -ErrorAction SilentlyContinue
-          Remove-Item (Join-Path $cache "flutter_tools.snapshot") -ErrorAction SilentlyContinue
-          Write-Host "Patched $file"
       - name: Scaffold windows
         run: |
           flutter create --org com.lanjet --project-name lanjet --platforms=windows tmp_scaffold
