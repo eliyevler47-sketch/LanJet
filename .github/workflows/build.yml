@@ -8,6 +8,10 @@ on:
 jobs:
   android:
     runs-on: ubuntu-latest
+    env:
+      GRADLE_OPTS: >-
+        -Dorg.gradle.internal.repository.max.tentatives=6
+        -Dorg.gradle.internal.repository.initial.backoff=5000
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -25,7 +29,7 @@ jobs:
           cp -r tmp_scaffold/android ./android
           rm -rf tmp_scaffold
       - run: flutter pub get
-      - name: Patch Android SDK, Manifest and Locks
+      - name: Patch Android SDK, Manifest, Locks and Maven mirror
         run: |
           python3 - <<'PY'
           import os, re, glob
@@ -153,6 +157,31 @@ jobs:
           '''
           with open(kt, 'w') as f:
               f.write(main_kt)
+
+          # Gradle init script: route Maven Central through Google mirror and add Aliyun as fallback.
+          init_dir = os.path.expanduser('~/.gradle/init.d')
+          os.makedirs(init_dir, exist_ok=True)
+          init_script = '''
+          def mirror = "https://maven-central.storage-download.googleapis.com/maven2/"
+          def aliyun = "https://maven.aliyun.com/repository/public/"
+          allprojects {
+              repositories {
+                  maven { url mirror }
+                  maven { url aliyun }
+              }
+          }
+          settingsEvaluated { settings ->
+              settings.pluginManagement {
+                  repositories {
+                      maven { url mirror }
+                      maven { url aliyun }
+                      gradlePluginPortal()
+                  }
+              }
+          }
+          '''
+          with open(os.path.join(init_dir, 'mirror.gradle'), 'w') as f:
+              f.write(init_script)
           PY
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
@@ -196,7 +225,7 @@ jobs:
             ($inserted -join "`r`n") | Set-Content -Encoding UTF8 $cmake
           }
           Get-Content $cmake | Select-Object -First 8
-      - run: flutter build windows --release --cmake-generator "Visual Studio 17 2022"
+      - run: flutter build windows --release
       - uses: actions/upload-artifact@v4
         with:
           name: lanjet-windows-exe
