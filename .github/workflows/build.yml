@@ -158,7 +158,6 @@ jobs:
           with open(kt, 'w') as f:
               f.write(main_kt)
 
-          # Gradle init script: only patch settings-level repositories, NOT allprojects.
           init_dir = os.path.expanduser('~/.gradle/init.d')
           os.makedirs(init_dir, exist_ok=True)
           init_script = '''
@@ -192,14 +191,32 @@ jobs:
 
   windows:
     runs-on: windows-latest
-    env:
-      CMAKE_GENERATOR: 'Visual Studio 17 2022'
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
           flutter-version: '3.35.7'
+      - name: Patch Flutter SDK generator constant to VS 2022
+        shell: pwsh
+        run: |
+          $root = $env:FLUTTER_ROOT
+          $file = Join-Path $root "packages\flutter_tools\lib\src\windows\build_windows.dart"
+          if (-not (Test-Path $file)) {
+            Write-Error "build_windows.dart not found at $file"
+            exit 1
+          }
+          $content = Get-Content -Raw $file
+          $old = 'Visual Studio 16 2019'
+          $new = 'Visual Studio 17 2022'
+          if ($content -notmatch [regex]::Escape($new)) {
+            $content = $content -replace [regex]::Escape($old), $new
+            Set-Content -Path $file -Value $content -Encoding UTF8
+          }
+          $cache = Join-Path $root "bin\cache"
+          Remove-Item (Join-Path $cache "flutter_tools.stamp") -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $cache "flutter_tools.snapshot") -ErrorAction SilentlyContinue
+          Write-Host "Patched $file"
       - name: Scaffold windows
         run: |
           flutter create --org com.lanjet --project-name lanjet --platforms=windows tmp_scaffold
@@ -207,26 +224,6 @@ jobs:
           Copy-Item -Recurse -Force tmp_scaffold\windows .\windows
           Remove-Item -Recurse -Force tmp_scaffold
       - run: flutter pub get
-      - name: Force CMake generator to VS 2022
-        shell: pwsh
-        run: |
-          $cmake = "windows\CMakeLists.txt"
-          $content = Get-Content -Raw $cmake
-          $force = 'set(CMAKE_GENERATOR "Visual Studio 17 2022" CACHE STRING "" FORCE)'
-          if ($content -notmatch 'Visual Studio 17 2022') {
-            $lines = $content -split "`r?`n"
-            $out = @()
-            $added = $false
-            foreach ($line in $lines) {
-              $out += $line
-              if (-not $added -and $line -match '^\s*cmake_minimum_required\s*\(') {
-                $out += $force
-                $added = $true
-              }
-            }
-            ($out -join "`r`n") | Set-Content -Encoding UTF8 $cmake
-          }
-          Get-Content $cmake | Select-Object -First 10
       - run: flutter build windows --release
       - uses: actions/upload-artifact@v4
         with:
