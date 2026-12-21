@@ -55,7 +55,14 @@ class DigestSink implements Sink<Digest> {
   void close() {}
 }
 
-class RemoteCancelledException implements Exception {}
+/// A final failure that must not be retried.
+class TransferStopped implements Exception {
+  TransferStopped(this.message);
+  final String message;
+
+  @override
+  String toString() => message;
+}
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
@@ -67,6 +74,8 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   static const MethodChannel _lockChannel = MethodChannel('lanjet/locks');
   static const int _udpPort = 53318;
+  static const String _multicastGroup = '224.0.0.167';
+  static const Duration _stallTimeout = Duration(seconds: 8);
 
   HttpServer? server;
   int serverPort = 8080;
@@ -94,18 +103,20 @@ class _HomePageState extends State<HomePage> {
   double sendProgress = 0;
   double sendSpeedMb = 0;
   String sendStatus = 'Idle';
-  String sendFileName = '';
-  String sendTarget = '';
   HttpClient? activeSendClient;
 
   bool receiving = false;
   bool lastCompletedReceive = false;
-  bool cancelReceiveRequested = false;
   double receiveProgress = 0;
   double receiveSpeedMb = 0;
   String receiveStatus = 'Idle';
   String receiveFileName = '';
   String receiveFrom = '';
+  String? activeUpload;
+  String? sessionKey;
+  String? cancelledKey;
+  DateTime cancelUntil = DateTime.fromMillisecondsSinceEpoch(0);
+  final Map<String, String> completedUploads = {};
   DateTime receiveSessionStart = DateTime.now();
   int receiveSessionStartBytes = 0;
   DateTime lastReceiveUi = DateTime.fromMillisecondsSinceEpoch(0);
@@ -208,11 +219,18 @@ class _HomePageState extends State<HomePage> {
         type: InternetAddressType.IPv4,
         includeLoopback: false,
       );
-      for (final iface in ifaces) {
-        for (final addr in iface.addresses) {
-          if (!addr.isLoopback) return addr.address;
+      final all = [
+        for (final iface in ifaces)
+          for (final addr in iface.addresses)
+            if (!addr.isLoopback) addr.address,
+      ];
+      final lan = RegExp(r'^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)');
+      for (final prefix in [RegExp(r'^192\.168\.'), lan]) {
+        for (final ip in all) {
+          if (prefix.hasMatch(ip)) return ip;
         }
       }
+      if (all.isNotEmpty) return all.first;
     } catch (_) {}
     return '127.0.0.1';
   }
@@ -241,17 +259,14 @@ class _HomePageState extends State<HomePage> {
           handleRequest,
           onError: (e) {
             if (mounted) {
-              setState(() {
-                serverStatus = 'Server stream error: $e';
-              });
+              setState(() => serverStatus = 'Server stream error: $e');
             }
           },
           onDone: () {
+            if (server != bound) return;
             server = null;
             if (mounted) {
-              setState(() {
-                serverStatus = 'Server stopped';
-              });
+              setState(() => serverStatus = 'Server stopped');
             }
           },
         );
@@ -269,21 +284,18 @@ class _HomePageState extends State<HomePage> {
     }
 
     if (mounted) {
-      setState(() {
-        serverStatus = 'Server ERROR: $lastErr';
-      });
+      setState(() => serverStatus = 'Server ERROR: $lastErr');
     }
   }
 
   Future<void> restartServer() async {
-    try {
-      await server?.close(force: true);
-    } catch (_) {}
+    final old = server;
     server = null;
+    try {
+      await old?.close(force: true);
+    } catch (_) {}
     if (mounted) {
-      setState(() {
-        serverStatus = 'Restarting server...';
-      });
+      setState(() => serverStatus = 'Restarting server...');
     }
     await startServer();
   }
@@ -293,57 +305,54 @@ class _HomePageState extends State<HomePage> {
     return digest.toString();
   }
 
-  void resetReceiveIdleTimer() {
+  Future<void> _reply(HttpRequest req, int code, {int? offset}) async {
+    req.response.statusCode = code;
+    if (offset != null) {
+      req.response.headers.set('X-Offset', offset.toString());
+      req.response.headers.contentType = ContentType.json;
+      req.response.write(jsonEncode({'offset': offset}));
+    }
+    await req.response.close();
+  }
+
+  /// Reads the unused body first so the sender can receive the status code.
+  Future<void> _reject(HttpRequest req, int code, {int? offset}) async {
+    await req.timeout(_stallTimeout).drain<void>();
+    await _reply(req, code, offset: offset);
+  }
+
+  bool _isCancelled(String key) =>
+      key == cancelledKey && DateTime.now().isBefore(cancelUntil);
+
+  void _endReceive(String status) {
     receiveIdleTimer?.cancel();
-    receiveIdleTimer = Timer(const Duration(seconds: 8), () {
-      if (mounted && receiving) {
-        setState(() {
-          receiving = false;
-          receiveProgress = 0;
-          receiveSpeedMb = 0;
-          receiveStatus =
-              'Receive idle / interrupted (partial saved for resume)';
-        });
-      }
+    receiving = false;
+    if (mounted) {
+      setState(() {
+        receiveProgress = 0;
+        receiveSpeedMb = 0;
+        receiveStatus = status;
+      });
+    }
+    addLog(status);
+  }
+
+  void _showReceive(int length, int total) {
+    if (!mounted) return;
+    lastReceiveUi = DateTime.now();
+    final sec =
+        lastReceiveUi.difference(receiveSessionStart).inMilliseconds / 1000.0;
+    setState(() {
+      receiveProgress =
+          total > 0 ? (length / total).clamp(0.0, 1.0).toDouble() : 0;
+      receiveSpeedMb =
+          sec > 0 ? ((length - receiveSessionStartBytes) / 1e6) / sec : 0;
+      receiveStatus = 'Receiving $receiveFileName from $receiveFrom: '
+          '${(receiveProgress * 100).toStringAsFixed(1)}%';
     });
   }
 
-  Future<void> _verifyReceivedFile(
-    String finalPath,
-    String expectedHash,
-    String safeName,
-    String fromName,
-    String remoteIp,
-  ) async {
-    try {
-      final digest = await hashFile(File(finalPath));
-      if (digest == expectedHash) {
-        addLog('SHA-256 OK: $safeName');
-        if (mounted) {
-          setState(() {
-            receiveStatus =
-                'Received successfully (SHA-256 OK): $safeName from $fromName ($remoteIp)';
-          });
-        }
-      } else {
-        addLog('SHA-256 MISMATCH: $safeName');
-        if (mounted) {
-          setState(() {
-            lastCompletedReceive = false;
-            receiveStatus =
-                'Received but SHA-256 MISMATCH: $safeName from $fromName ($remoteIp)';
-          });
-        }
-      }
-    } catch (e) {
-      addLog('Hash error: $e');
-    }
-  }
-
   Future<void> handleRequest(HttpRequest req) async {
-    RandomAccessFile? raf;
-    bool responseClosed = false;
-
     try {
       if (req.uri.path == '/ping') {
         req.response.headers.contentType = ContentType.json;
@@ -357,276 +366,215 @@ class _HomePageState extends State<HomePage> {
         return;
       }
 
-      if (req.uri.path == '/upload') {
-        if (receiveDir.isEmpty) {
-          req.response.statusCode = 500;
-          req.response.write('Receive folder not set');
-          await req.response.close();
-          return;
-        }
-
-        final rawName = req.uri.queryParameters['name'] ?? 'file.bin';
-        final safeName = rawName.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
-        final fromName = (req.uri.queryParameters['fromName'] ?? 'Unknown')
-            .replaceAll(RegExp(r'[\r\n]'), ' ');
-        final remoteIp =
-            req.connectionInfo?.remoteAddress.address ?? 'unknown-ip';
-
-        final partPath = '$receiveDir${Platform.pathSeparator}$safeName.part';
-        final finalPath = '$receiveDir${Platform.pathSeparator}$safeName';
-        final partFile = File(partPath);
-
-        if (req.method == 'HEAD') {
-          final len = await partFile.exists() ? await partFile.length() : 0;
-          req.response.headers.set('X-Offset', len.toString());
-          await req.response.close();
-          return;
-        }
-
-        if (req.method == 'POST') {
-          if (cancelReceiveRequested) {
-            cancelReceiveRequested = false;
-            req.response.statusCode = 499;
-            req.response.write('cancelled');
-            await req.response.close();
-            return;
-          }
-
-          final offset = int.tryParse(
-                req.uri.queryParameters['offset'] ?? '0',
-              ) ??
-              0;
-          final total = int.tryParse(
-                req.uri.queryParameters['total'] ?? '0',
-              ) ??
-              0;
-          final expectedHash = req.uri.queryParameters['sha256'] ?? '';
-
-          final curLen = await partFile.exists() ? await partFile.length() : 0;
-          if (offset != curLen) {
-            req.response.statusCode = 409;
-            req.response.headers.set('X-Offset', curLen.toString());
-            req.response.headers.contentType = ContentType.json;
-            req.response.write(jsonEncode({'offset': curLen}));
-            await req.response.close();
-            return;
-          }
-
-          if (!receiving || receiveFileName != safeName) {
-            receiveSessionStart = DateTime.now();
-            receiveSessionStartBytes = curLen;
-          }
-          receiving = true;
-          lastCompletedReceive = false;
-          receiveFileName = safeName;
-          receiveFrom = '$fromName ($remoteIp)';
-          receiveProgress =
-              total > 0 ? (curLen / total).clamp(0.0, 1.0).toDouble() : 0;
-          receiveStatus =
-              'Receiving $safeName from $receiveFrom: ${(receiveProgress * 100).toStringAsFixed(1)}%';
-
-          resetReceiveIdleTimer();
-          raf = await partFile.open(mode: FileMode.append);
-          int newLen = curLen;
-          int receivedThisChunk = 0;
-          final expectedChunk = req.contentLength;
-
-          await for (final chunk in req) {
-            if (cancelReceiveRequested) {
-              cancelReceiveRequested = false;
-              throw RemoteCancelledException();
-            }
-            await raf.writeFrom(chunk);
-            receivedThisChunk += chunk.length;
-            newLen += chunk.length;
-            resetReceiveIdleTimer();
-
-            final now = DateTime.now();
-            if (mounted &&
-                now.difference(lastReceiveUi).inMilliseconds >= 150) {
-              lastReceiveUi = now;
-              final el =
-                  now.difference(receiveSessionStart).inMilliseconds / 1000.0;
-              final bytes = newLen - receiveSessionStartBytes;
-              setState(() {
-                receiveProgress =
-                    total > 0 ? (newLen / total).clamp(0.0, 1.0).toDouble() : 0;
-                receiveSpeedMb = el > 0 ? (bytes / 1e6) / el : 0;
-                receiveStatus =
-                    'Receiving $safeName from $receiveFrom: ${(receiveProgress * 100).toStringAsFixed(1)}%';
-              });
-            }
-          }
-
-          await raf.flush();
-          await raf.close();
-          raf = null;
-
-          if (expectedChunk > 0 && receivedThisChunk < expectedChunk) {
-            receiveIdleTimer?.cancel();
-            receiving = false;
-            if (mounted) {
-              setState(() {
-                receiveProgress = total > 0
-                    ? (newLen / total).clamp(0.0, 1.0).toDouble()
-                    : 0;
-                receiveSpeedMb = 0;
-                receiveStatus =
-                    'Receive interrupted mid-chunk ($safeName at ${(receiveProgress * 100).toStringAsFixed(1)}%) - partial saved for resume';
-              });
-            }
-            req.response.statusCode = 500;
-            req.response.write('incomplete chunk');
-            await req.response.close();
-            responseClosed = true;
-            return;
-          }
-
-          if (total > 0 && newLen >= total) {
-            final existing = File(finalPath);
-            if (await existing.exists()) await existing.delete();
-            await partFile.rename(finalPath);
-            receiveIdleTimer?.cancel();
-            receiving = false;
-            if (mounted) {
-              setState(() {
-                receiveProgress = 1.0;
-                receiveSpeedMb = 0;
-                lastCompletedReceive = true;
-                receiveStatus =
-                    'Received successfully: $safeName from $receiveFrom';
-              });
-            }
-            addLog('Received from $receiveFrom: $safeName');
-
-            req.response.headers.contentType = ContentType.json;
-            req.response.write(jsonEncode({'offset': newLen}));
-            await req.response.close();
-            responseClosed = true;
-
-            if (expectedHash.isNotEmpty) {
-              unawaited(
-                _verifyReceivedFile(
-                  finalPath,
-                  expectedHash,
-                  safeName,
-                  fromName,
-                  remoteIp,
-                ),
-              );
-            }
-            return;
-          }
-
-          final now = DateTime.now();
-          if (mounted && now.difference(lastReceiveUi).inMilliseconds >= 150) {
-            lastReceiveUi = now;
-            final el =
-                now.difference(receiveSessionStart).inMilliseconds / 1000.0;
-            final bytes = newLen - receiveSessionStartBytes;
-            setState(() {
-              receiveProgress =
-                  total > 0 ? (newLen / total).clamp(0.0, 1.0).toDouble() : 0;
-              receiveSpeedMb = el > 0 ? (bytes / 1e6) / el : 0;
-              receiveStatus =
-                  'Receiving $safeName from $receiveFrom: ${(receiveProgress * 100).toStringAsFixed(1)}%';
-            });
-          }
-
-          req.response.headers.contentType = ContentType.json;
-          req.response.write(jsonEncode({'offset': newLen}));
-          await req.response.close();
-          responseClosed = true;
-          return;
-        }
+      if (req.uri.path != '/upload' ||
+          (req.method != 'HEAD' && req.method != 'POST')) {
+        await _reply(req, 404);
+        return;
+      }
+      if (receiveDir.isEmpty) {
+        await _reject(req, 500);
+        return;
       }
 
-      req.response.statusCode = 404;
-      await req.response.close();
-    } on RemoteCancelledException {
-      try {
-        await raf?.flush();
-        await raf?.close();
-      } catch (_) {}
-      receiveIdleTimer?.cancel();
-      if (mounted) {
-        setState(() {
-          receiving = false;
-          receiveProgress = 0;
-          receiveSpeedMb = 0;
-          receiveStatus = 'Receive cancelled by user (partial saved)';
-        });
+      var safeName = (req.uri.queryParameters['name'] ?? 'file.bin')
+          .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), '_');
+      if (safeName.isEmpty || safeName == '.' || safeName == '..') {
+        safeName = 'file.bin';
       }
-      if (!responseClosed) {
-        try {
-          req.response.statusCode = 499;
-          req.response.write('cancelled');
-          await req.response.close();
-        } catch (_) {}
+      final fromName = (req.uri.queryParameters['fromName'] ?? 'Unknown')
+          .replaceAll(RegExp(r'[\r\n]'), ' ');
+      final finalPath = '$receiveDir${Platform.pathSeparator}$safeName';
+      final partFile = File('$finalPath.part');
+
+      if (req.method == 'HEAD') {
+        final len = await partFile.exists() ? await partFile.length() : 0;
+        req.response.headers.set('X-Offset', len.toString());
+        await req.response.close();
+        return;
       }
+
+      await _handleChunk(req, safeName, fromName, finalPath, partFile);
     } catch (e) {
-      try {
-        await raf?.flush();
-        await raf?.close();
-      } catch (_) {}
+      addLog('Request error: $e');
+    }
+  }
+
+  Future<void> _handleChunk(
+    HttpRequest req,
+    String safeName,
+    String fromName,
+    String finalPath,
+    File partFile,
+  ) async {
+    if (activeUpload != null) {
+      await _reject(req, 503);
+      return;
+    }
+    final key = '$safeName|$fromName';
+    activeUpload = key;
+    RandomAccessFile? raf;
+
+    try {
+      final query = req.uri.queryParameters;
+      final offset = int.tryParse(query['offset'] ?? '') ?? -1;
+      final total = int.tryParse(query['total'] ?? '') ?? -1;
+      final expectedHash = query['sha256'] ?? '';
+      if (offset < 0 || total < 0) {
+        await _reject(req, 400);
+        return;
+      }
+      if (_isCancelled(key)) {
+        await _reject(req, 499);
+        return;
+      }
+
+      var curLen = await partFile.exists() ? await partFile.length() : 0;
+      if (offset == 0 && curLen > total) {
+        await partFile.delete();
+        curLen = 0;
+      }
+
+      // The final response was lost: confirm the finished file again.
+      if (offset == total &&
+          curLen == 0 &&
+          req.contentLength == 0 &&
+          completedUploads[key] == '$total|$expectedHash') {
+        await _reject(req, 200, offset: total);
+        return;
+      }
+      if (offset != curLen) {
+        await _reject(req, 409, offset: curLen);
+        return;
+      }
+
       receiveIdleTimer?.cancel();
+      if (!receiving || sessionKey != key) {
+        receiveSessionStart = DateTime.now();
+        receiveSessionStartBytes = curLen;
+        unawaited(_acquireLocks());
+      }
+      sessionKey = key;
+      receiving = true;
+      lastCompletedReceive = false;
+      receiveFileName = safeName;
+      final remoteIp =
+          req.connectionInfo?.remoteAddress.address ?? 'unknown-ip';
+      receiveFrom = '$fromName ($remoteIp)';
+      _showReceive(curLen, total);
+
+      raf = await partFile.open(mode: FileMode.append);
+      var newLen = curLen;
+      var cancelled = false;
+
+      await for (final chunk in req.timeout(_stallTimeout)) {
+        cancelled = cancelled || _isCancelled(key);
+        if (cancelled) continue;
+        await raf.writeFrom(chunk);
+        newLen += chunk.length;
+        if (DateTime.now().difference(lastReceiveUi).inMilliseconds >= 150) {
+          _showReceive(newLen, total);
+        }
+      }
+
+      await raf.close();
+      raf = null;
+
+      if (cancelled) {
+        _endReceive('Receive cancelled by user (partial saved)');
+        await _reply(req, 499);
+        return;
+      }
+      if (req.contentLength >= 0 && newLen - curLen < req.contentLength) {
+        throw const HttpException('incomplete chunk');
+      }
+
+      if (newLen < total) {
+        _showReceive(newLen, total);
+        receiveIdleTimer = Timer(_stallTimeout, () {
+          if (receiving && activeUpload == null) {
+            _endReceive('Receive interrupted (partial saved for resume)');
+          }
+        });
+        await _reply(req, 200, offset: newLen);
+        return;
+      }
+
+      if (expectedHash.isNotEmpty) {
+        if (mounted) {
+          setState(() => receiveStatus = 'Verifying $safeName ...');
+        }
+        if (await hashFile(partFile) != expectedHash) {
+          await partFile.delete();
+          _endReceive('Receive error: SHA-256 mismatch for $safeName');
+          await _reply(req, 422);
+          return;
+        }
+      }
+
+      final existing = File(finalPath);
+      if (await existing.exists()) await existing.delete();
+      await partFile.rename(finalPath);
+      completedUploads[key] = '$total|$expectedHash';
+      receiving = false;
       if (mounted) {
         setState(() {
-          receiving = false;
-          receiveProgress = 0;
+          receiveProgress = 1;
           receiveSpeedMb = 0;
-          receiveStatus = 'Receive error: $e';
+          lastCompletedReceive = true;
+          receiveStatus = 'Received successfully: $safeName from $receiveFrom';
         });
       }
-      addLog('Receive error: $e');
-      if (!responseClosed) {
-        try {
-          req.response.statusCode = 500;
-          req.response.write('$e');
-          await req.response.close();
-        } catch (_) {}
-      }
+      addLog('Received from $receiveFrom: $safeName');
+      await _reply(req, 200, offset: newLen);
+    } catch (e) {
+      _endReceive('Receive error: $e (partial saved for resume)');
+      try {
+        await _reply(req, 500);
+      } catch (_) {}
+    } finally {
+      try {
+        await raf?.close();
+      } catch (_) {}
+      activeUpload = null;
     }
   }
 
   Future<void> startUdp() async {
     try {
       udp?.close();
-      udp = await RawDatagramSocket.bind(
+      final socket = await RawDatagramSocket.bind(
         InternetAddress.anyIPv4,
         _udpPort,
         reuseAddress: true,
       );
-      udp!.broadcastEnabled = true;
+      udp = socket;
+      socket.broadcastEnabled = true;
+      try {
+        socket.joinMulticast(InternetAddress(_multicastGroup));
+      } catch (_) {}
 
-      udp!.listen((event) {
-        if (event == RawSocketEvent.read) {
-          final dg = udp!.receive();
-          if (dg == null) return;
-          try {
-            final map = jsonDecode(utf8.decode(dg.data)) as Map<String, dynamic>;
-            if (map['app'] == 'lanjet') {
-              final ip = dg.address.address;
-              final port = (map['port'] as num?)?.toInt() ?? 8080;
-              String name = (map['name'] as String?) ?? '';
-              final platform = (map['platform'] as String?) ?? '';
-              if (name.isEmpty || name.toLowerCase() == 'localhost') {
-                name = 'Device ${ip.split('.').last}';
-              }
-
-              if (ip != localIp && ip != '127.0.0.1' && mounted) {
-                setState(() {
-                  peers[ip] = Peer(
-                    name: name,
-                    ip: ip,
-                    port: port,
-                    platform: platform,
-                  );
-                });
-              }
-            }
-          } catch (_) {}
-        }
+      socket.listen((event) {
+        if (event != RawSocketEvent.read) return;
+        final dg = socket.receive();
+        if (dg == null) return;
+        try {
+          final map = jsonDecode(utf8.decode(dg.data)) as Map<String, dynamic>;
+          if (map['app'] != 'lanjet') return;
+          final ip = dg.address.address;
+          if (ip == localIp || ip == '127.0.0.1' || !mounted) return;
+          var name = (map['name'] as String?) ?? '';
+          if (name.isEmpty || name.toLowerCase() == 'localhost') {
+            name = 'Device ${ip.split('.').last}';
+          }
+          setState(() {
+            peers[ip] = Peer(
+              name: name,
+              ip: ip,
+              port: (map['port'] as num?)?.toInt() ?? 8080,
+              platform: (map['platform'] as String?) ?? '',
+            );
+          });
+        } catch (_) {}
       });
 
       sendUdpAnnounce();
@@ -643,50 +591,32 @@ class _HomePageState extends State<HomePage> {
       'platform': Platform.operatingSystem,
     }));
 
-    try {
-      udp?.send(payload, InternetAddress('255.255.255.255'), _udpPort);
-    } catch (_) {}
-    try {
-      udp?.send(payload, InternetAddress('224.0.0.167'), _udpPort);
-    } catch (_) {}
-
     final parts = localIp.split('.');
-    if (parts.length == 4) {
-      final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
+    final targets = [
+      '255.255.255.255',
+      _multicastGroup,
+      if (parts.length == 4) '${parts[0]}.${parts[1]}.${parts[2]}.255',
+    ];
+    for (final target in targets) {
       try {
-        udp?.send(payload, InternetAddress('$prefix.255'), _udpPort);
+        udp?.send(payload, InternetAddress(target), _udpPort);
       } catch (_) {}
-
-      final myLast = int.tryParse(parts[3]) ?? 0;
-      for (int i = 1; i <= 254; i++) {
-        if (i == myLast) continue;
-        try {
-          udp?.send(payload, InternetAddress('$prefix.$i'), _udpPort);
-        } catch (_) {}
-      }
     }
   }
 
   Future<void> scanLan({bool silent = false}) async {
     if (scanning) return;
+    final parts = localIp.split('.');
+    if (parts.length != 4) return;
     scanning = true;
-    if (!silent) {
-      addLog('Scanning local network...');
-    }
-
+    if (!silent) addLog('Scanning local network...');
     sendUdpAnnounce();
 
-    final parts = localIp.split('.');
-    if (parts.length != 4) {
-      scanning = false;
-      return;
-    }
     final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
-    final ips = <String>[];
-    for (int i = 1; i <= 254; i++) {
-      final ip = '$prefix.$i';
-      if (ip != localIp) ips.add(ip);
-    }
+    final ips = <String>[
+      for (int i = 1; i <= 254; i++)
+        if ('$prefix.$i' != localIp) '$prefix.$i',
+    ];
 
     int index = 0;
     Future<void> worker() async {
@@ -706,16 +636,13 @@ class _HomePageState extends State<HomePage> {
                 .timeout(const Duration(milliseconds: 350));
             if (resp.statusCode == 200 && body.contains('"app":"lanjet"')) {
               final map = jsonDecode(body) as Map<String, dynamic>;
-              final name = (map['name'] as String?) ?? 'Device $ip';
-              final p = (map['port'] as num?)?.toInt() ?? port;
-              final platform = (map['platform'] as String?) ?? '';
-              if (mounted && ip != localIp) {
+              if (mounted) {
                 setState(() {
                   peers[ip] = Peer(
-                    name: name,
+                    name: (map['name'] as String?) ?? 'Device $ip',
                     ip: ip,
-                    port: p,
-                    platform: platform,
+                    port: (map['port'] as num?)?.toInt() ?? port,
+                    platform: (map['platform'] as String?) ?? '',
                   );
                 });
               }
@@ -729,9 +656,7 @@ class _HomePageState extends State<HomePage> {
 
     await Future.wait(List.generate(50, (_) => worker()));
     scanning = false;
-    if (!silent) {
-      addLog('Scan done. Devices found: ${peers.length}');
-    }
+    if (!silent) addLog('Scan done. Devices found: ${peers.length}');
   }
 
   Future<void> chooseReceiveFolder() async {
@@ -739,7 +664,7 @@ class _HomePageState extends State<HomePage> {
       final path = await FilePicker.platform.getDirectoryPath(
         dialogTitle: 'Select save folder',
       );
-      if (path == null || path.isEmpty) return;
+      if (path == null || path.isEmpty || receiving) return;
 
       final testFile = File('$path${Platform.pathSeparator}.lanjet_test');
       await testFile.writeAsString('ok');
@@ -754,9 +679,7 @@ class _HomePageState extends State<HomePage> {
       addLog('Save folder changed: $path');
     } catch (e) {
       if (mounted) {
-        setState(() {
-          receiveStatus = 'Folder not writable: $e';
-        });
+        setState(() => receiveStatus = 'Folder not writable: $e');
       }
     }
   }
@@ -764,278 +687,230 @@ class _HomePageState extends State<HomePage> {
   Future<void> pickFile() async {
     if (sending) return;
     final result = await FilePicker.platform.pickFiles(allowMultiple: false);
-    if (result != null && result.files.single.path != null) {
-      final p = result.files.single.path!;
+    if (result == null || result.files.single.path == null) return;
+    final p = result.files.single.path!;
+    if (!mounted) return;
+    setState(() {
       if (receiving &&
-          receiveFileName.isNotEmpty &&
           p == '$receiveDir${Platform.pathSeparator}$receiveFileName') {
-        if (mounted) {
-          setState(() {
-            sendStatus =
-                'Cannot send file that is currently being received';
-          });
-        }
+        sendStatus = 'Cannot send file that is currently being received';
         return;
       }
-      if (mounted) {
-        setState(() {
-          selectedFile = p;
-          lastCompletedSend = false;
-          sendProgress = 0;
-          sendSpeedMb = 0;
-          sendFileName = p.split(Platform.pathSeparator).last;
-          sendStatus = 'Selected: $sendFileName';
-        });
-      }
-    }
+      selectedFile = p;
+      lastCompletedSend = false;
+      sendProgress = 0;
+      sendSpeedMb = 0;
+      sendStatus = 'Selected: ${p.split(Platform.pathSeparator).last}';
+    });
   }
 
-  Future<int> fetchServerOffset(
-    HttpClient client,
-    String host,
-    int port,
-    String qName,
-    String qFrom,
-  ) async {
-    final headUri = Uri.parse(
-      'http://$host:$port/upload?name=$qName&fromName=$qFrom',
-    );
-    final headReq = await client.headUrl(headUri);
-    final headResp = await headReq.close();
-    final val = int.tryParse(headResp.headers.value('x-offset') ?? '0') ?? 0;
-    await headResp.drain<void>();
-    return val;
+  HttpClient _newSendClient() {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 15)
+      ..idleTimeout = const Duration(minutes: 5);
+    activeSendClient = client;
+    return client;
+  }
+
+  Future<int> fetchServerOffset(HttpClient client, Uri base) async {
+    const limit = Duration(seconds: 10);
+    final head = await client.headUrl(base);
+    final resp = await head.close().timeout(limit);
+    final value = int.tryParse(resp.headers.value('x-offset') ?? '0') ?? 0;
+    await resp.drain<void>().timeout(limit);
+    if (resp.statusCode != 200) {
+      throw HttpException('HEAD failed: ${resp.statusCode}');
+    }
+    return value;
   }
 
   Future<void> postChunk(
     HttpClient client,
-    String host,
-    int port,
-    String qName,
-    String qFrom,
+    Uri base,
     int startOffset,
     int total,
     List<int> bytes,
     String? finalHash,
   ) async {
     final uri = Uri.parse(
-      'http://$host:$port/upload?name=$qName&fromName=$qFrom&offset=$startOffset&total=$total'
+      '$base&offset=$startOffset&total=$total'
       '${finalHash != null ? '&sha256=$finalHash' : ''}',
     );
+    // The last request also waits for the receiver to verify the file.
+    final limit = finalHash != null
+        ? const Duration(minutes: 10)
+        : const Duration(seconds: 30);
     final post = await client.postUrl(uri);
     post.headers.set(HttpHeaders.connectionHeader, 'keep-alive');
     post.contentLength = bytes.length;
     if (bytes.isNotEmpty) post.add(bytes);
-    final resp = await post.close();
-    final body = await utf8.decoder.bind(resp).join();
+    final resp = await post.close().timeout(limit);
+    await resp.drain<void>().timeout(limit);
     if (resp.statusCode == 499) {
-      throw RemoteCancelledException();
+      throw TransferStopped('Receiver cancelled the transfer');
+    }
+    if (resp.statusCode == 422) {
+      throw TransferStopped('SHA-256 mismatch on receiver');
     }
     if (resp.statusCode != 200) {
-      throw Exception('HTTP ${resp.statusCode}: $body');
+      throw HttpException('HTTP ${resp.statusCode}');
     }
+  }
+
+  void _checkCancel() {
+    if (cancelSendRequested) throw TransferStopped('Cancelled by user');
+  }
+
+  void _setSendStatus(String status) {
+    if (mounted) setState(() => sendStatus = status);
   }
 
   Future<void> sendTo(String host, int port) async {
     final path = selectedFile;
     final cleanHost = host.trim();
     if (path == null || cleanHost.isEmpty) {
-      if (mounted) {
-        setState(() {
-          sendStatus = 'Select a file and device IP:port first';
-        });
-      }
+      _setSendStatus('Select a file and device IP:port first');
       return;
     }
     if (sending) return;
 
-    cancelSendRequested = false;
-    lastCompletedSend = false;
+    final file = File(path);
+    final isSelf = cleanHost == localIp ||
+        cleanHost == 'localhost' ||
+        cleanHost.startsWith('127.');
+    if (isSelf &&
+        file.parent.absolute.path == Directory(receiveDir).absolute.path) {
+      _setSendStatus('Cannot send a file from the save folder to this device');
+      return;
+    }
 
+    cancelSendRequested = false;
     setState(() {
       sending = true;
+      lastCompletedSend = false;
       sendProgress = 0;
       sendSpeedMb = 0;
-      sendTarget = '$cleanHost:$port';
-      sendStatus = 'Connecting to $sendTarget ...';
+      sendStatus = 'Connecting to $cleanHost:$port ...';
     });
 
     await _acquireLocks();
-
-    HttpClient client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 15);
-    client.idleTimeout = const Duration(minutes: 5);
-    activeSendClient = client;
-
+    var client = _newSendClient();
     RandomAccessFile? raf;
 
     try {
-      final file = File(path);
       final total = await file.length();
       final name = path.split(Platform.pathSeparator).last;
-      sendFileName = name;
-      final qName = Uri.encodeQueryComponent(name);
-      final qFrom = Uri.encodeQueryComponent(deviceName);
-
-      int offset = await fetchServerOffset(
-        client,
-        cleanHost,
-        port,
-        qName,
-        qFrom,
+      final base = Uri.parse(
+        'http://$cleanHost:$port/upload'
+        '?name=${Uri.encodeQueryComponent(name)}'
+        '&fromName=${Uri.encodeQueryComponent(deviceName)}',
       );
-      if (offset < 0 || offset > total) offset = 0;
 
-      bool hashValid = offset == 0;
+      var offset = await fetchServerOffset(client, base);
+      if (offset > total) offset = 0;
+
       final digestSink = DigestSink();
       final hashSink = sha256.startChunkedConversion(digestSink);
+      var hashedUpTo = 0;
+      String? fullHash;
 
       raf = await file.open();
-      await raf.setPosition(offset);
-
-      const int chunkSize = 1024 * 1024;
+      const chunkSize = 1024 * 1024;
       final sw = Stopwatch()..start();
-      int runBytes = 0;
-      int consecutiveErrors = 0;
+      var runBytes = 0;
+      var errors = 0;
+      var finished = false;
 
-      while (offset < total) {
-        if (cancelSendRequested) {
-          throw Exception('Cancelled by user');
+      while (!finished) {
+        _checkCancel();
+        final start = offset;
+        await raf.setPosition(start);
+        final bytes = await raf.read(math.min<int>(chunkSize, total - start));
+        if (bytes.isEmpty && start < total) {
+          throw TransferStopped('Unexpected EOF reading file at $start');
         }
+        final end = start + bytes.length;
 
-        final chunkStart = offset;
-        final int toRead = math.min<int>(chunkSize, total - chunkStart);
-        await raf.setPosition(chunkStart);
-        final bytes = await raf.read(toRead);
-        if (bytes.isEmpty) {
-          throw Exception('Unexpected EOF reading file at $chunkStart');
-        }
-
-        if (hashValid) {
+        if (start == hashedUpTo && bytes.isNotEmpty) {
           hashSink.add(bytes);
+          hashedUpTo = end;
         }
-
-        final isFinal = chunkStart + bytes.length >= total;
-        String? finalHash;
-        if (isFinal && hashValid) {
-          hashSink.close();
-          finalHash = digestSink.value?.toString();
-        }
-
-        bool done = false;
-        bool advancedByServer = false;
-
-        while (!done) {
-          if (cancelSendRequested) {
-            throw Exception('Cancelled by user');
-          }
-          try {
-            await postChunk(
-              client,
-              cleanHost,
-              port,
-              qName,
-              qFrom,
-              chunkStart,
-              total,
-              bytes,
-              finalHash,
-            );
-            done = true;
-            consecutiveErrors = 0;
-          } on RemoteCancelledException {
-            throw Exception('Receiver cancelled the transfer');
-          } catch (e) {
-            if (cancelSendRequested) {
-              throw Exception('Cancelled by user');
-            }
-            consecutiveErrors++;
-            hashValid = false;
-            if (consecutiveErrors > 40) {
-              rethrow;
-            }
-
-            try {
-              client.close(force: true);
-            } catch (_) {}
-            client = HttpClient()
-              ..connectionTimeout = const Duration(seconds: 15);
-            client.idleTimeout = const Duration(minutes: 5);
-            activeSendClient = client;
-
-            await Future.delayed(
-              Duration(
-                milliseconds:
-                    math.min<int>(2000, 300 * consecutiveErrors),
-              ),
-            );
-
-            int serverOffset;
-            try {
-              serverOffset = await fetchServerOffset(
-                client,
-                cleanHost,
-                port,
-                qName,
-                qFrom,
-              );
-            } catch (_) {
-              await Future.delayed(const Duration(milliseconds: 500));
-              continue;
-            }
-
-            if (serverOffset == chunkStart + bytes.length) {
-              done = true;
-              consecutiveErrors = 0;
-            } else if (serverOffset != chunkStart) {
-              offset = serverOffset;
-              await raf.setPosition(offset);
-              advancedByServer = true;
-              done = true;
-            } else {
-              await raf.setPosition(chunkStart);
-            }
+        if (end >= total && fullHash == null) {
+          if (hashedUpTo == total) {
+            hashSink.close();
+            fullHash = digestSink.value.toString();
+          } else {
+            // Resumed transfer: hash the whole file from disk.
+            _setSendStatus('Computing checksum of $name ...');
+            fullHash = await hashFile(file);
+            _checkCancel();
           }
         }
 
-        if (advancedByServer) {
+        try {
+          await postChunk(
+            client,
+            base,
+            start,
+            total,
+            bytes,
+            end >= total ? fullHash : null,
+          );
+          offset = end;
+          runBytes += bytes.length;
+          errors = 0;
+          finished = end >= total;
           final sec = sw.elapsedMilliseconds / 1000.0;
           if (mounted) {
             setState(() {
-              sendProgress =
-                  total == 0 ? 1 : (offset / total).clamp(0.0, 1.0).toDouble();
+              sendProgress = total == 0 ? 1 : offset / total;
               sendSpeedMb = sec > 0 ? (runBytes / 1e6) / sec : 0;
-              sendStatus =
-                  'Resuming $name to $cleanHost:$port: ${(sendProgress * 100).toStringAsFixed(1)}%';
+              sendStatus = 'Sending $name to $cleanHost:$port: '
+                  '${(sendProgress * 100).toStringAsFixed(1)}%';
             });
           }
-          continue;
-        }
-
-        offset = chunkStart + bytes.length;
-        runBytes += bytes.length;
-
-        final sec = sw.elapsedMilliseconds / 1000.0;
-        if (mounted) {
-          setState(() {
-            sendProgress =
-                total == 0 ? 1 : (offset / total).clamp(0.0, 1.0).toDouble();
-            sendSpeedMb = sec > 0 ? (runBytes / 1e6) / sec : 0;
-            sendStatus =
-                'Sending $name to $cleanHost:$port: ${(sendProgress * 100).toStringAsFixed(1)}%';
-          });
+        } on TransferStopped {
+          rethrow;
+        } catch (e) {
+          _checkCancel();
+          if (++errors > 40) rethrow;
+          _setSendStatus('Reconnecting ($errors/40) ...');
+          client.close(force: true);
+          await Future.delayed(
+            Duration(milliseconds: math.min<int>(2000, 300 * errors)),
+          );
+          _checkCancel();
+          client = _newSendClient();
+          try {
+            final serverOffset = await fetchServerOffset(client, base);
+            if (end >= total) {
+              try {
+                await postChunk(
+                  client,
+                  base,
+                  total,
+                  total,
+                  const <int>[],
+                  fullHash,
+                );
+                finished = true;
+              } on HttpException {
+                // Not complete yet: resume from the server offset.
+              }
+            }
+            offset = serverOffset > total ? 0 : serverOffset;
+          } on IOException {
+            // Still offline: retry on the next loop.
+          } on TimeoutException {
+            // Still offline: retry on the next loop.
+          }
         }
       }
 
-      await raf.close();
-      raf = null;
-
       if (mounted) {
         setState(() {
-          sending = false;
           lastCompletedSend = true;
-          sendProgress = 1.0;
-          sendSpeedMb = 0;
+          sendProgress = 1;
           sendStatus =
               'Sent successfully: $name to $cleanHost:$port from $deviceName';
         });
@@ -1045,74 +920,61 @@ class _HomePageState extends State<HomePage> {
       }
       addLog('Sent to $cleanHost:$port: $name');
     } catch (e) {
-      try {
-        await raf?.close();
-      } catch (_) {}
       if (mounted) {
         setState(() {
-          sending = false;
-          lastCompletedSend = false;
           sendProgress = 0;
-          sendSpeedMb = 0;
           sendStatus = cancelSendRequested
-              ? 'Send cancelled by user (partial saved on receiver, press Send to resume)'
+              ? 'Send cancelled by user (press Send to resume)'
               : 'Send error: $e (press Send to resume)';
         });
       }
-      addLog(
-        cancelSendRequested
-            ? 'Send cancelled: $path'
-            : 'Send error to $cleanHost:$port: $e',
-      );
+      addLog('Send stopped ($cleanHost:$port): $e');
     } finally {
-      activeSendClient = null;
       try {
-        client.close(force: true);
+        await raf?.close();
       } catch (_) {}
+      activeSendClient = null;
+      client.close(force: true);
+      if (mounted) {
+        setState(() {
+          sending = false;
+          sendSpeedMb = 0;
+        });
+      }
     }
   }
 
   void cancelSend() {
     cancelSendRequested = true;
-    try {
-      activeSendClient?.close(force: true);
-    } catch (_) {}
-    if (mounted) {
-      setState(() {
-        sendStatus = 'Cancelling send...';
-      });
-    }
+    activeSendClient?.close(force: true);
+    _setSendStatus('Cancelling send...');
   }
 
   void cancelReceive() {
-    cancelReceiveRequested = true;
-    receiveIdleTimer?.cancel();
-    if (mounted) {
-      setState(() {
-        receiving = false;
-        receiveProgress = 0;
-        receiveSpeedMb = 0;
-        receiveStatus = 'Receive cancelled by user (partial saved)';
-      });
+    cancelledKey = sessionKey;
+    cancelUntil = DateTime.now().add(const Duration(seconds: 10));
+    if (activeUpload == null) {
+      _endReceive('Receive cancelled by user (partial saved)');
+    } else if (mounted) {
+      setState(() => receiveStatus = 'Cancelling receive...');
     }
-    addLog('Receive cancelled by user');
   }
 
   void sendManual() {
     final value = ipController.text.trim();
     if (value.isEmpty) return;
     final parts = value.split(':');
-    final host = parts[0].trim();
     final port = parts.length > 1
         ? (int.tryParse(parts[1].trim()) ?? serverPort)
         : serverPort;
-    sendTo(host, port);
+    sendTo(parts[0].trim(), port);
   }
 
   void addLog(String message) {
     final now = DateTime.now();
-    final ts =
-        '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}:${now.second.toString().padLeft(2, '0')}';
+    final ts = [now.hour, now.minute, now.second]
+        .map((v) => v.toString().padLeft(2, '0'))
+        .join(':');
     if (mounted) {
       setState(() {
         logs.insert(0, '[$ts] $message');
@@ -1126,7 +988,6 @@ class _HomePageState extends State<HomePage> {
     if (status.startsWith('Send error') ||
         status.startsWith('Receive error') ||
         status.startsWith('Receive interrupted') ||
-        status.contains('mismatch') ||
         status.contains('cancelled') ||
         status.contains('Cannot')) {
       return Colors.redAccent;
@@ -1134,8 +995,17 @@ class _HomePageState extends State<HomePage> {
     return null;
   }
 
-  Widget _buildSendCard() {
-    final bool ok = lastCompletedSend && !sending;
+  Widget _buildTransferCard({
+    required String title,
+    required String status,
+    required String detail,
+    required double progress,
+    required double speed,
+    required bool completed,
+    required bool active,
+    required String cancelLabel,
+    required VoidCallback onCancel,
+  }) {
     return Card(
       margin: const EdgeInsets.only(bottom: 10),
       child: Padding(
@@ -1143,92 +1013,36 @@ class _HomePageState extends State<HomePage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
-              'SENDING',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
+            Text(title, style: const TextStyle(fontWeight: FontWeight.bold)),
             const SizedBox(height: 4),
             Text(
-              sendStatus,
+              status,
               style: TextStyle(
                 fontWeight: FontWeight.bold,
-                color: _statusColor(sendStatus, ok),
+                color: _statusColor(status, completed),
               ),
             ),
+            if (detail.isNotEmpty)
+              Text(detail, style: const TextStyle(fontSize: 12)),
             const SizedBox(height: 6),
             LinearProgressIndicator(
-              value: sendProgress,
-              color: ok ? Colors.greenAccent : null,
+              value: progress,
+              color: completed ? Colors.greenAccent : null,
             ),
             const SizedBox(height: 4),
             Row(
               children: [
                 Text(
-                  '${(sendProgress * 100).toStringAsFixed(1)}% | ${sendSpeedMb.toStringAsFixed(2)} MB/s',
+                  '${(progress * 100).toStringAsFixed(1)}% | '
+                  '${speed.toStringAsFixed(2)} MB/s',
                 ),
                 const Spacer(),
-                if (sending)
+                if (active)
                   TextButton(
-                    onPressed: cancelSend,
-                    child: const Text(
-                      'Cancel Send',
-                      style: TextStyle(color: Colors.redAccent),
-                    ),
-                  ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildReceiveCard() {
-    final bool ok = lastCompletedReceive && !receiving;
-    return Card(
-      margin: const EdgeInsets.only(bottom: 10),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'RECEIVING',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              receiveStatus,
-              style: TextStyle(
-                fontWeight: FontWeight.bold,
-                color: _statusColor(receiveStatus, ok),
-              ),
-            ),
-            if (receiveFileName.isNotEmpty || receiveFrom.isNotEmpty) ...[
-              const SizedBox(height: 2),
-              Text(
-                'File: $receiveFileName   From: $receiveFrom',
-                style: const TextStyle(fontSize: 12),
-              ),
-            ],
-            const SizedBox(height: 6),
-            LinearProgressIndicator(
-              value: receiveProgress,
-              color: ok ? Colors.greenAccent : null,
-            ),
-            const SizedBox(height: 4),
-            Row(
-              children: [
-                Text(
-                  '${(receiveProgress * 100).toStringAsFixed(1)}% | ${receiveSpeedMb.toStringAsFixed(2)} MB/s',
-                ),
-                const Spacer(),
-                if (receiving)
-                  TextButton(
-                    onPressed: cancelReceive,
-                    child: const Text(
-                      'Cancel Receive',
-                      style: TextStyle(color: Colors.redAccent),
+                    onPressed: onCancel,
+                    child: Text(
+                      cancelLabel,
+                      style: const TextStyle(color: Colors.redAccent),
                     ),
                   ),
               ],
@@ -1295,7 +1109,7 @@ class _HomePageState extends State<HomePage> {
           Align(
             alignment: Alignment.centerLeft,
             child: TextButton(
-              onPressed: chooseReceiveFolder,
+              onPressed: receiving ? null : chooseReceiveFolder,
               child: const Text('Choose Save Folder'),
             ),
           ),
@@ -1312,19 +1126,11 @@ class _HomePageState extends State<HomePage> {
                 child: const Text('Scan'),
               ),
               TextButton(
-                onPressed: () {
-                  setState(() {
-                    showDevices = !showDevices;
-                  });
-                },
+                onPressed: () => setState(() => showDevices = !showDevices),
                 child: Text(showDevices ? 'Hide' : 'Show'),
               ),
               TextButton(
-                onPressed: () {
-                  setState(() {
-                    peers.clear();
-                  });
-                },
+                onPressed: () => setState(peers.clear),
                 child: const Text('Clear'),
               ),
             ],
@@ -1371,8 +1177,30 @@ class _HomePageState extends State<HomePage> {
             child: const Text('Send'),
           ),
           const SizedBox(height: 12),
-          _buildSendCard(),
-          _buildReceiveCard(),
+          _buildTransferCard(
+            title: 'SENDING',
+            status: sendStatus,
+            detail: '',
+            progress: sendProgress,
+            speed: sendSpeedMb,
+            completed: lastCompletedSend && !sending,
+            active: sending,
+            cancelLabel: 'Cancel Send',
+            onCancel: cancelSend,
+          ),
+          _buildTransferCard(
+            title: 'RECEIVING',
+            status: receiveStatus,
+            detail: receiveFileName.isEmpty
+                ? ''
+                : 'File: $receiveFileName   From: $receiveFrom',
+            progress: receiveProgress,
+            speed: receiveSpeedMb,
+            completed: lastCompletedReceive && !receiving,
+            active: receiving,
+            cancelLabel: 'Cancel Receive',
+            onCancel: cancelReceive,
+          ),
           const SizedBox(height: 8),
           if (logs.isNotEmpty) ...[
             const Text(
