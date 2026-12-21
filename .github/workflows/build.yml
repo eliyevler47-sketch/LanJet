@@ -1,18 +1,174 @@
-name: lanjet
-description: LanJet - fast LAN file transfer (Windows + Android)
-publish_to: "none"
-version: 1.0.0+1
+name: build-lanjet
 
-environment:
-  sdk: ">=3.4.0 <4.0.0"
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
 
-dependencies:
-  flutter:
-    sdk: flutter
-  file_picker: ^10.1.2
-  path_provider: ^2.1.4
-  crypto: ^3.0.3
-  wakelock_plus: ^1.2.8
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Scaffold android
+        run: |
+          flutter create --org com.lanjet --project-name lanjet --platforms=android tmp_scaffold
+          cp -r tmp_scaffold/android ./android
+      - run: flutter pub get
+      - name: Patch Android SDK, Manifest and Locks
+        run: |
+          python3 - <<'PY'
+          import os, re, glob
 
-flutter:
-  uses-material-design: true
+          candidates = ['android/app/build.gradle', 'android/app/build.gradle.kts']
+          app_gradle = next((p for p in candidates if os.path.exists(p)), None)
+          if not app_gradle:
+              raise SystemExit('app build.gradle(.kts) not found')
+          s = open(app_gradle).read()
+          s = re.sub(r'compileSdk\s*=\s*flutter\.compileSdkVersion', 'compileSdk = 36', s)
+          s = re.sub(r'compileSdk\s*=\s*\d+', 'compileSdk = 36', s)
+          s = re.sub(r'compileSdkVersion\s*=\s*flutter\.compileSdkVersion', 'compileSdkVersion = 36', s)
+          s = re.sub(r'compileSdkVersion\s*=\s*\d+', 'compileSdkVersion = 36', s)
+          s = re.sub(r'compileSdkVersion\s+flutter\.compileSdkVersion', 'compileSdkVersion 36', s)
+          s = re.sub(r'compileSdkVersion\s+\d+', 'compileSdkVersion 36', s)
+          open(app_gradle, 'w').write(s)
+
+          home = os.path.expanduser('~')
+          patterns = [
+              f'{home}/.pub-cache/hosted/pub.dev/*/android/build.gradle',
+              f'{home}/.pub-cache/hosted/pub.dev/*/android/build.gradle.kts',
+          ]
+          for pat in patterns:
+              for path in glob.glob(pat):
+                  c = open(path).read()
+                  c2 = re.sub(r'compileSdkVersion\s*(?:flutter\.)?\d+', 'compileSdkVersion 36', c)
+                  c2 = re.sub(r'compileSdkVersion\s*flutter\.compileSdkVersion', 'compileSdkVersion 36', c2)
+                  c2 = re.sub(r'compileSdk\s*=\s*flutter\.compileSdkVersion', 'compileSdk = 36', c2)
+                  c2 = re.sub(r'compileSdk\s*=\s*\d+', 'compileSdk = 36', c2)
+                  c2 = re.sub(r'compileSdk\s+\d+', 'compileSdk 36', c2)
+                  if c2 != c:
+                      open(path, 'w').write(c2)
+
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = open(p).read()
+          perms = [
+              'android.permission.INTERNET',
+              'android.permission.ACCESS_NETWORK_STATE',
+              'android.permission.ACCESS_WIFI_STATE',
+              'android.permission.CHANGE_WIFI_STATE',
+              'android.permission.CHANGE_WIFI_MULTICAST_STATE',
+              'android.permission.WAKE_LOCK',
+              'android.permission.FOREGROUND_SERVICE',
+              'android.permission.NEARBY_WIFI_DEVICES',
+              'android.permission.ACCESS_LOCAL_NETWORK',
+          ]
+          for perm in perms:
+              if perm not in s:
+                  extra = ' android:usesPermissionFlags="neverForLocation"' if perm.endswith('NEARBY_WIFI_DEVICES') else ''
+                  s = s.replace('<application', f'<uses-permission android:name="{perm}"{extra}/>\n    <application', 1)
+
+          if 'usesCleartextTraffic' not in s:
+              s = s.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
+          open(p, 'w').write(s)
+
+          kt = 'android/app/src/main/kotlin/com/lanjet/lanjet/MainActivity.kt'
+          os.makedirs(os.path.dirname(kt), exist_ok=True)
+          main_kt = '''package com.lanjet.lanjet
+
+import android.content.Context
+import android.net.wifi.WifiManager
+import android.os.PowerManager
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+
+class MainActivity : FlutterActivity() {
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "lanjet/locks")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "acquire" -> {
+                        acquireLocks()
+                        result.success(true)
+                    }
+                    "release" -> {
+                        releaseLocks()
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun acquireLocks() {
+        try {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LanJet::WakeLock")
+                wakeLock?.setReferenceCounted(false)
+            }
+            if (wakeLock?.isHeld == false) wakeLock?.acquire(60 * 60 * 1000L)
+        } catch (_: Exception) {}
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            if (wifiLock == null) {
+                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "LanJet::WifiLock")
+                wifiLock?.setReferenceCounted(false)
+            }
+            if (wifiLock?.isHeld == false) wifiLock?.acquire()
+        } catch (_: Exception) {}
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            if (multicastLock == null) {
+                multicastLock = wm.createMulticastLock("LanJet::MulticastLock")
+                multicastLock?.setReferenceCounted(false)
+            }
+            if (multicastLock?.isHeld == false) multicastLock?.acquire()
+        } catch (_: Exception) {}
+    }
+
+    private fun releaseLocks() {
+        try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
+        try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Exception) {}
+        try { if (multicastLock?.isHeld == true) multicastLock?.release() } catch (_: Exception) {}
+    }
+
+    override fun onDestroy() {
+        releaseLocks()
+        super.onDestroy()
+    }
+}
+'''
+          open(kt, 'w').write(main_kt)
+          PY
+      - run: flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lanjet-android-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Scaffold windows
+        run: |
+          flutter create --org com.lanjet --project-name lanjet --platforms=windows tmp_scaffold
+          Copy-Item -Recurse -Force tmp_scaffold\windows .\windows
+      - run: flutter pub get
+      - run: flutter build windows --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lanjet-windows-exe
+          path: build/windows/x64/runner/Release/
