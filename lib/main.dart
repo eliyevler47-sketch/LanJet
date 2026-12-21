@@ -62,9 +62,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   static const MethodChannel _lockChannel = MethodChannel('lanjet/locks');
   static const int _udpPort = 53318;
   static const String _multicastGroup = '224.0.0.167';
-  static const Duration _stallTimeout = Duration(seconds: 20);
-  static const int _chunkSize = 8 * 1024 * 1024;
-  static const int _parallelWorkers = 4;
+  static const Duration _stallTimeout = Duration(seconds: 15);
+  static const int _chunkSize = 4 * 1024 * 1024;
+  static const int _parallelWorkers = 2;
 
   HttpServer? server;
   int serverPort = 8080;
@@ -106,6 +106,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String receiveFileName = '';
   String receiveFrom = '';
   int _activeUploadCount = 0;
+  Future<void> _diskWriteQueue = Future<void>.value();
   String? sessionKey;
   String? cancelledKey;
   DateTime cancelUntil = DateTime.fromMillisecondsSinceEpoch(0);
@@ -150,7 +151,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   void _closeAllSendClients() {
     for (final c in _activeSendClients.toList()) {
-      c.close(force: true);
+      try {
+        c.close(force: true);
+      } catch (_) {}
     }
     _activeSendClients.clear();
   }
@@ -280,7 +283,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           candidatePort,
         );
         bound.autoCompress = false;
-        bound.idleTimeout = const Duration(seconds: 180);
+        bound.idleTimeout = const Duration(seconds: 120);
         server = bound;
         serverPort = candidatePort;
 
@@ -391,6 +394,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     });
   }
 
+  Future<T> _runSerializedDisk<T>(Future<T> Function() action) async {
+    final completer = Completer<void>();
+    final prev = _diskWriteQueue;
+    _diskWriteQueue = completer.future;
+    await prev;
+    try {
+      return await action();
+    } finally {
+      completer.complete();
+    }
+  }
+
   Future<void> handleRequest(HttpRequest req) async {
     try {
       if (req.uri.path == '/ping') {
@@ -448,7 +463,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   ) async {
     _activeUploadCount++;
     final key = '$safeName|$fromName';
-    RandomAccessFile? raf;
 
     try {
       final query = req.uri.queryParameters;
@@ -492,27 +506,27 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           req.connectionInfo?.remoteAddress.address ?? 'unknown-ip';
       receiveFrom = '$fromName ($remoteIp)';
 
-      raf = await partFile.open(mode: FileMode.append);
-      if (offset != curLen && req.contentLength > 0) {
-        await raf.setPosition(offset);
-      }
-
       var newLen = offset;
       var cancelled = false;
 
       await for (final chunk in req.timeout(_stallTimeout)) {
         cancelled = cancelled || _isCancelled(key);
         if (cancelled) continue;
-        await raf.writeFrom(chunk);
+        final writeOffset = newLen;
+        await _runSerializedDisk(() async {
+          final raf = await partFile.open(mode: FileMode.writeOnlyAppend);
+          try {
+            await raf.setPosition(writeOffset);
+            await raf.writeFrom(chunk);
+          } finally {
+            await raf.close();
+          }
+        });
         newLen += chunk.length;
         if (DateTime.now().difference(lastReceiveUi).inMilliseconds >= 250) {
-          final reported = math.max(curLen, newLen);
-          _showReceive(reported, total);
+          _showReceive(math.max(curLen, newLen), total);
         }
       }
-
-      await raf.close();
-      raf = null;
 
       if (cancelled) {
         _endReceive('Receive cancelled (partial saved for resume)');
@@ -564,9 +578,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _endReceive('Receive error: $e (partial saved for resume)');
       await _reply(req, 500);
     } finally {
-      try {
-        await raf?.close();
-      } catch (_) {}
       _activeUploadCount = math.max(0, _activeUploadCount - 1);
     }
   }
@@ -740,15 +751,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   HttpClient _newSendClient() {
     final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 15)
-      ..idleTimeout = const Duration(seconds: 45)
+      ..connectionTimeout = const Duration(seconds: 10)
+      ..idleTimeout = const Duration(seconds: 30)
       ..maxConnectionsPerHost = _parallelWorkers;
     _activeSendClients.add(client);
     return client;
   }
 
   Future<int> fetchServerOffset(HttpClient client, Uri base) async {
-    const limit = Duration(seconds: 12);
+    const limit = Duration(seconds: 10);
     final head = await client.headUrl(base);
     head.headers.set(HttpHeaders.connectionHeader, 'close');
     final resp = await head.close().timeout(limit);
@@ -768,14 +779,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     List<int> bytes,
     String? finalHash,
   ) async {
+    if (cancelSendRequested) throw TransferStopped('Cancelled by user');
     final uri = Uri.parse(
       '$base&offset=$startOffset&total=$total'
       '${finalHash != null ? '&sha256=$finalHash' : ''}',
     );
     final limit = finalHash != null
-        ? const Duration(minutes: 10)
-        : const Duration(seconds: 90);
-    final post = await client.postUrl(uri);
+        ? const Duration(minutes: 5)
+        : const Duration(seconds: 45);
+    final post = await client.postUrl(uri).timeout(const Duration(seconds: 12));
     post.headers.set(HttpHeaders.connectionHeader, 'close');
     post.contentLength = bytes.length;
     if (bytes.isNotEmpty) post.add(bytes);
@@ -907,7 +919,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 break;
               } on TransferStopped catch (e) {
                 if (e.message.contains('resumable')) {
-                  if (++retries > 60) rethrow;
+                  if (++retries > 20) rethrow;
                   _setSendStatus('Receiver cancelled — waiting to resume...');
                   await Future.delayed(const Duration(seconds: 2));
                   continue;
@@ -915,21 +927,25 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 rethrow;
               } catch (_) {
                 _checkCancel();
-                if (++retries > 60) rethrow;
-                _setSendStatus('Reconnecting ($retries/60) ...');
+                if (++retries > 25) rethrow;
+                _setSendStatus('Reconnecting ($retries/25) ...');
                 await Future.delayed(
-                  Duration(milliseconds: math.min(2500, 300 * retries)),
+                  Duration(milliseconds: math.min(2000, 300 * retries)),
                 );
               }
             }
           }
         } finally {
-          await raf.close();
+          try {
+            await raf.close().timeout(const Duration(seconds: 3));
+          } catch (_) {}
         }
       }
 
-      await Future.wait(List.generate(workers, (_) => workerLoop()));
+      await Future.wait(List.generate(workers, (_) => workerLoop()))
+          .timeout(const Duration(minutes: 30));
 
+      _checkCancel();
       _setSendStatus('Verifying SHA-256 checksum...');
       final fullHash = await hashFile(file);
       await postChunk(client, base, total, total, const <int>[], fullHash);
@@ -950,15 +966,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     } catch (e) {
       if (mounted) {
         setState(() {
+          sendSpeedMb = 0;
           sendStatus = userCancelledSend
               ? 'Send cancelled by user (press Send to resume)'
-              : 'Send paused: $e (will resume on open or Send)';
+              : 'Send paused: $e (press Send to resume)';
         });
       }
       addLog('Send stopped ($cleanHost:$port): $e');
     } finally {
       _activeSendClients.remove(client);
-      client.close(force: true);
+      try {
+        client.close(force: true);
+      } catch (_) {}
+      cancelSendRequested = false;
       if (mounted) {
         setState(() {
           sending = false;
@@ -973,7 +993,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     interruptedByBackground = false;
     cancelSendRequested = true;
     _closeAllSendClients();
-    _setSendStatus('Cancelling send...');
+    if (mounted) {
+      setState(() {
+        sending = false;
+        sendSpeedMb = 0;
+        sendStatus = 'Send cancelled by user (press Send to resume)';
+      });
+    }
+    addLog('Send cancelled by user');
   }
 
   void cancelReceive() {
