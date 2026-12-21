@@ -62,12 +62,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   static const MethodChannel _lockChannel = MethodChannel('lanjet/locks');
   static const int _udpPort = 53318;
   static const String _multicastGroup = '224.0.0.167';
-  static const Duration _stallTimeout = Duration(seconds: 20);
+  static const Duration _stallTimeout = Duration(seconds: 25);
 
-  // 2x limits (chunk size 8 MB, max 2 concurrent send/receive workers)
   static const int _chunkSize = 8 * 1024 * 1024;
   static const int _maxSendWorkers = 2;
   static const int _maxReceiveUploads = 2;
+  static const double _maxSmallFileThresholdMb = 70;
 
   HttpServer? server;
   int serverPort = 8080;
@@ -89,6 +89,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   int? lastSendPort;
   bool interruptedByBackground = false;
   bool userCancelledSend = false;
+
+  // Small-file IDM bypass threshold (default 50 MB, max 70 MB)
+  double smallFileThresholdMb = 50;
+  double smallFileSpeedCapMb = 12;
 
   bool showDevices = true;
   bool scanning = false;
@@ -286,7 +290,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           candidatePort,
         );
         bound.autoCompress = false;
-        bound.idleTimeout = const Duration(seconds: 120);
+        bound.idleTimeout = const Duration(seconds: 180);
         server = bound;
         serverPort = candidatePort;
 
@@ -513,6 +517,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       final remoteIp =
           req.connectionInfo?.remoteAddress.address ?? 'unknown-ip';
       receiveFrom = '$fromName ($remoteIp)';
+      _showReceive(curLen, total);
 
       var newLen = offset;
       var cancelled = false;
@@ -531,7 +536,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           }
         });
         newLen += chunk.length;
-        if (DateTime.now().difference(lastReceiveUi).inMilliseconds >= 250) {
+        if (DateTime.now().difference(lastReceiveUi).inMilliseconds >= 120) {
           _showReceive(math.max(curLen, newLen), total);
         }
       }
@@ -568,7 +573,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
       final existing = File(finalPath);
       if (await existing.exists()) await existing.delete();
-      await partFile.rename(finalPath);
+      try {
+        await partFile.rename(finalPath);
+      } catch (_) {
+        await partFile.copy(finalPath);
+        await partFile.delete();
+      }
+
       completedUploads[key] = '$total|$expectedHash';
       receiving = false;
       sessionKey = null;
@@ -580,7 +591,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           receiveStatus = 'Received successfully: $safeName from $receiveFrom';
         });
       }
-      addLog('Received from $receiveFrom: $safeName');
+      addLog('Received from $receiveFrom: $safeName -> $finalPath');
       await _reply(req, 200, offset: total);
     } catch (e) {
       _endReceive('Receive error: $e (partial saved for resume)');
@@ -793,8 +804,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       '${finalHash != null ? '&sha256=$finalHash' : ''}',
     );
     final limit = finalHash != null
-        ? const Duration(minutes: 5)
-        : const Duration(seconds: 45);
+        ? const Duration(minutes: 15)
+        : const Duration(seconds: 60);
     final post = await client.postUrl(uri).timeout(const Duration(seconds: 12));
     post.headers.set(HttpHeaders.connectionHeader, 'close');
     post.contentLength = bytes.length;
@@ -864,6 +875,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
     try {
       final total = await file.length();
+      final totalMb = total / (1024 * 1024);
+      final isSmallFile = totalMb <= smallFileThresholdMb;
+      final workers = isSmallFile ? 1 : _maxSendWorkers;
+      final chunkSize = isSmallFile ? 512 * 1024 : _chunkSize;
+
       final name = path.split(Platform.pathSeparator).last;
       final base = Uri.parse(
         'http://$cleanHost:$port/upload'
@@ -877,12 +893,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       final sw = Stopwatch()..start();
       var lastUi = DateTime.fromMillisecondsSinceEpoch(0);
 
-      final workers = total > 32 * 1024 * 1024 ? _maxSendWorkers : 1;
-
       int claimNextStart() {
         if (nextOffset >= total) return -1;
         final start = nextOffset;
-        nextOffset = math.min(total, start + _chunkSize);
+        nextOffset = math.min(total, start + chunkSize);
         return start;
       }
 
@@ -893,7 +907,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             _checkCancel();
             final start = claimNextStart();
             if (start < 0) break;
-            final len = math.min(_chunkSize, total - start);
+            final len = math.min(chunkSize, total - start);
             await raf.setPosition(start);
             final bytes = await raf.read(len);
             if (bytes.length != len) {
@@ -904,18 +918,30 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             while (true) {
               _checkCancel();
               try {
+                final chunkSw = Stopwatch()..start();
                 await postChunk(client, base, start, total, bytes, null);
+                if (isSmallFile && smallFileSpeedCapMb > 0) {
+                  final expectedMs =
+                      ((bytes.length / 1e6) / smallFileSpeedCapMb) * 1000;
+                  final remaining = expectedMs - chunkSw.elapsedMilliseconds;
+                  if (remaining > 0) {
+                    await Future.delayed(
+                      Duration(milliseconds: remaining.round()),
+                    );
+                  }
+                }
                 sentBytes = math.min(total, sentBytes + bytes.length);
                 if (mounted &&
-                    DateTime.now().difference(lastUi).inMilliseconds >= 250) {
+                    DateTime.now().difference(lastUi).inMilliseconds >= 150) {
                   lastUi = DateTime.now();
                   final sec = sw.elapsedMilliseconds / 1000.0;
                   final delta = math.max(0, sentBytes - serverOffset);
                   setState(() {
                     sendProgress = total == 0 ? 1 : sentBytes / total;
                     sendSpeedMb = sec > 0 ? (delta / 1e6) / sec : 0;
-                    sendStatus = 'Sending $name ($workers x 8MB): '
-                        '${(sendProgress * 100).toStringAsFixed(1)}%';
+                    sendStatus = isSmallFile
+                        ? 'Sending $name (Small/Safe): ${(sendProgress * 100).toStringAsFixed(1)}%'
+                        : 'Sending $name ($workers x 8MB): ${(sendProgress * 100).toStringAsFixed(1)}%';
                   });
                 }
                 break;
@@ -1168,6 +1194,36 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               onPressed: receiving ? null : chooseReceiveFolder,
               child: const Text('Choose Save Folder'),
             ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Small file IDM bypass: ${smallFileThresholdMb.round()} MB '
+            '(max $_maxSmallFileThresholdMb MB)',
+            style: const TextStyle(fontSize: 12),
+          ),
+          Slider(
+            value: smallFileThresholdMb,
+            min: 1,
+            max: _maxSmallFileThresholdMb,
+            divisions: 69,
+            label: '${smallFileThresholdMb.round()} MB',
+            onChanged: sending
+                ? null
+                : (v) => setState(() => smallFileThresholdMb = v),
+          ),
+          Text(
+            'Small file speed cap: ${smallFileSpeedCapMb.round()} MB/s',
+            style: const TextStyle(fontSize: 12),
+          ),
+          Slider(
+            value: smallFileSpeedCapMb,
+            min: 2,
+            max: 25,
+            divisions: 23,
+            label: '${smallFileSpeedCapMb.round()} MB/s',
+            onChanged: sending
+                ? null
+                : (v) => setState(() => smallFileSpeedCapMb = v),
           ),
           const Divider(),
           Row(
