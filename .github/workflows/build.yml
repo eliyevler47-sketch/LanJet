@@ -36,7 +36,9 @@ jobs:
           cp -r tmp_scaffold/android ./android
           rm -rf tmp_scaffold
       - run: flutter pub get
-      - name: Patch Android SDK, Manifest, Locks and Maven mirror
+      - name: GitHub Analyze Check
+        run: flutter analyze
+      - name: Patch Android SDK, DocumentFile, Manifest, Locks and Maven mirror
         run: |
           python3 - <<'PY'
           import os, re, glob
@@ -60,12 +62,26 @@ jobs:
               raise SystemExit('app build.gradle(.kts) not found')
           patch_sdk(app_gradle)
 
+          with open(app_gradle) as f:
+              g = f.read()
+          dep = (
+              "implementation 'androidx.documentfile:documentfile:1.0.1'"
+              if app_gradle.endswith('.gradle')
+              else 'implementation("androidx.documentfile:documentfile:1.0.1")'
+          )
+          if 'documentfile' not in g:
+              if 'dependencies {' in g:
+                  g = g.replace('dependencies {', f'dependencies {{\n    {dep}', 1)
+              else:
+                  g += f'\ndependencies {{\n    {dep}\n}}\n'
+              with open(app_gradle, 'w') as f:
+                  f.write(g)
+
           cache = os.environ.get('PUB_CACHE') or os.path.expanduser('~/.pub-cache')
           for name in ('build.gradle', 'build.gradle.kts'):
               for path in glob.glob(f'{cache}/hosted/pub.dev/*/android/{name}'):
                   patch_sdk(path)
 
-          # Add a Maven Central mirror next to existing mavenCentral() lines.
           mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
           files = ['android/settings.gradle.kts', 'android/build.gradle.kts']
           root = os.environ.get('FLUTTER_ROOT')
@@ -113,17 +129,26 @@ jobs:
           os.makedirs(os.path.dirname(kt), exist_ok=True)
           main_kt = '''package com.lanjet.lanjet
 
+          import android.app.Activity
           import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
           import android.net.wifi.WifiManager
           import android.os.PowerManager
+          import androidx.documentfile.provider.DocumentFile
           import io.flutter.embedding.android.FlutterActivity
           import io.flutter.embedding.engine.FlutterEngine
           import io.flutter.plugin.common.MethodChannel
+          import java.io.File
+          import java.io.FileInputStream
 
           class MainActivity : FlutterActivity() {
               private var wakeLock: PowerManager.WakeLock? = null
               private var wifiLock: WifiManager.WifiLock? = null
               private var multicastLock: WifiManager.MulticastLock? = null
+
+              private var pendingSafResult: MethodChannel.Result? = null
+              private val safPickRequestCode = 9401
 
               override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
                   super.configureFlutterEngine(flutterEngine)
@@ -141,6 +166,74 @@ jobs:
                               else -> result.notImplemented()
                           }
                       }
+
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "lanjet/saf")
+                      .setMethodCallHandler { call, result ->
+                          when (call.method) {
+                              "pickFolderUri" -> {
+                                  if (pendingSafResult != null) {
+                                      result.error("BUSY", "Picker already open", null)
+                                      return@setMethodCallHandler
+                                  }
+                                  pendingSafResult = result
+                                  val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                                      addFlags(
+                                          Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                              Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                                              Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                                      )
+                                  }
+                                  startActivityForResult(intent, safPickRequestCode)
+                              }
+                              "exportFile" -> {
+                                  val treeUri = call.argument<String>("treeUri") ?: ""
+                                  val srcPath = call.argument<String>("srcPath") ?: ""
+                                  val fileName = call.argument<String>("fileName") ?: "file.bin"
+                                  result.success(exportToTree(treeUri, srcPath, fileName))
+                              }
+                              else -> result.notImplemented()
+                          }
+                      }
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode != safPickRequestCode) return
+                  val res = pendingSafResult
+                  pendingSafResult = null
+                  if (resultCode != Activity.RESULT_OK || data?.data == null) {
+                      res?.success(null)
+                      return
+                  }
+                  val uri = data.data!!
+                  val flags = data.flags and (
+                      Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                          Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                      )
+                  try {
+                      contentResolver.takePersistableUriPermission(uri, flags)
+                  } catch (_: Exception) {}
+                  res?.success(uri.toString())
+              }
+
+              private fun exportToTree(treeUriStr: String, srcPath: String, fileName: String): Boolean {
+                  return try {
+                      if (treeUriStr.isEmpty()) return false
+                      val src = File(srcPath)
+                      if (!src.exists()) return false
+                      val root = DocumentFile.fromTreeUri(this, Uri.parse(treeUriStr)) ?: return false
+                      root.findFile(fileName)?.delete()
+                      val target = root.createFile("application/octet-stream", fileName) ?: return false
+                      contentResolver.openOutputStream(target.uri, "wt")?.use { out ->
+                          FileInputStream(src).use { input ->
+                              input.copyTo(out, bufferSize = 64 * 1024)
+                          }
+                          out.flush()
+                      } ?: return false
+                      true
+                  } catch (_: Exception) {
+                      false
+                  }
               }
 
               private fun acquireLocks() {
@@ -214,6 +307,8 @@ jobs:
           Copy-Item -Recurse -Force tmp_scaffold\windows .\windows
           Remove-Item -Recurse -Force tmp_scaffold
       - run: flutter pub get
+      - name: GitHub Analyze Check
+        run: flutter analyze
       - run: flutter build windows --release
       - uses: actions/upload-artifact@v4
         with:
