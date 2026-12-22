@@ -66,6 +66,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   static const Duration _stallTimeout = Duration(seconds: 25);
 
   static const int _chunkSize = 8 * 1024 * 1024;
+  static const int _streamSliceSize = 128 * 1024;
   static const int _maxSendWorkers = 2;
   static const int _maxReceiveUploads = 2;
 
@@ -92,9 +93,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool interruptedByBackground = false;
   bool userCancelledSend = false;
 
+  // 0 = Unlimited, 1..100 = MB/s real streaming rate limit
   double sendSpeedLimitMb = 0;
-  DateTime _rateWindowStart = DateTime.now();
-  int _rateWindowBytes = 0;
 
   bool showDevices = true;
   bool scanning = false;
@@ -573,7 +573,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       final sig = '$total|$expectedHash';
       if (offset == total &&
           req.contentLength == 0 &&
-          completedUploads[key] == sig &&
+          (completedUploads[key] == sig ||
+              (expectedHash.isNotEmpty &&
+                  completedUploads[key]?.startsWith('$total|') == true)) &&
           !(await partFile.exists())) {
         receiveIdleTimer?.cancel();
         receiving = false;
@@ -882,28 +884,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     return value;
   }
 
-  Future<void> _throttleSendBytes(int bytesCount) async {
-    final limitMb = sendSpeedLimitMb;
-    if (limitMb <= 0 || bytesCount <= 0) return;
-
-    final now = DateTime.now();
-    final elapsedMs = now.difference(_rateWindowStart).inMilliseconds;
-    if (elapsedMs >= 1000) {
-      _rateWindowStart = now;
-      _rateWindowBytes = 0;
-    }
-
-    _rateWindowBytes += bytesCount;
-    final budgetBytes = limitMb * 1e6;
-    if (_rateWindowBytes > budgetBytes) {
-      final overMb = (_rateWindowBytes - budgetBytes) / 1e6;
-      final waitMs = ((overMb / limitMb) * 1000).clamp(50, 2000).round();
-      await Future.delayed(Duration(milliseconds: waitMs));
-      _rateWindowStart = DateTime.now();
-      _rateWindowBytes = 0;
-    }
-  }
-
+  // Real streaming paced POST so Send speed limit works on every chunk/file size
   Future<void> postChunk(
     HttpClient client,
     Uri base,
@@ -919,11 +900,34 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
     final limit = finalHash != null
         ? const Duration(minutes: 15)
-        : const Duration(seconds: 60);
+        : const Duration(seconds: 120);
     final post = await client.postUrl(uri).timeout(const Duration(seconds: 12));
     post.headers.set(HttpHeaders.connectionHeader, 'close');
     post.contentLength = bytes.length;
-    if (bytes.isNotEmpty) post.add(bytes);
+
+    if (bytes.isNotEmpty) {
+      final limitMb = sendSpeedLimitMb;
+      if (limitMb <= 0) {
+        post.add(bytes);
+      } else {
+        final bytesPerSec = limitMb * 1e6;
+        final sw = Stopwatch()..start();
+        var sentInPost = 0;
+        for (int pos = 0; pos < bytes.length; pos += _streamSliceSize) {
+          _checkCancel();
+          final end = math.min(bytes.length, pos + _streamSliceSize);
+          final slice = bytes.sublist(pos, end);
+          post.add(slice);
+          sentInPost += slice.length;
+          final expectedMs = (sentInPost / bytesPerSec) * 1000.0;
+          final waitMs = (expectedMs - sw.elapsedMilliseconds).round();
+          if (waitMs > 0) {
+            await Future.delayed(Duration(milliseconds: waitMs));
+          }
+        }
+      }
+    }
+
     final resp = await post.close().timeout(limit);
     await resp.drain<void>().timeout(limit);
     if (resp.statusCode == 499) {
@@ -935,7 +939,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (resp.statusCode != 200) {
       throw HttpException('HTTP ${resp.statusCode}');
     }
-    await _throttleSendBytes(bytes.length);
   }
 
   void _checkCancel() {
@@ -974,8 +977,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     userCancelledSend = false;
     interruptedByBackground = false;
     cancelSendRequested = false;
-    _rateWindowStart = DateTime.now();
-    _rateWindowBytes = 0;
 
     setState(() {
       sending = true;
@@ -992,7 +993,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
     try {
       final total = await file.length();
-      final workers = total > 32 * 1024 * 1024 ? _maxSendWorkers : 1;
+      final workers =
+          (sendSpeedLimitMb <= 0 && total > 32 * 1024 * 1024)
+              ? _maxSendWorkers
+              : 1;
 
       final name = path.split(Platform.pathSeparator).last;
       final base = Uri.parse(
